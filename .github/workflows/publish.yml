@@ -1,0 +1,82 @@
+name: Publish crate
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Publish sorane-trust via Trusted Publishing (use auth-check for an OIDC smoke test)
+        type: choice
+        default: auth-check
+        options:
+          - auth-check
+          - sorane-trust
+
+permissions:
+  contents: read
+
+jobs:
+  publish-trust:
+    name: crates.io Trusted Publishing (sorane-trust)
+    if: >-
+      github.repository == 'sorane-dev/trust' &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' || inputs.mode != 'auth-check'
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        if: github.event_name == 'push' || inputs.mode != 'auth-check'
+        run: rustup toolchain install 1.96.0 --profile minimal
+      - name: Verify release tag, CI, and crates.io status
+        id: check
+        if: github.event_name == 'push' || inputs.mode != 'auth-check'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo +1.96.0 metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "sorane-trust") | .version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Release tag must match Cargo.toml (expected v$version)"
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          tested_commit=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
+            --event push --branch main --commit "$commit" --status success --limit 1 \
+            --json headSha --jq '.[0].headSha // empty')
+          if [[ "$tested_commit" != "$commit" ]]; then
+            echo "::error::The tagged commit requires a successful CI run on main"
+            exit 1
+          fi
+          ver_status=$(curl -sS -o /dev/null -w '%{http_code}' -A 'sorane-trust-publish' \
+            "https://crates.io/api/v1/crates/sorane-trust/${version}")
+          if [[ "$ver_status" == "200" ]]; then
+            echo "::notice::sorane-trust ${version} is already published on crates.io"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Authenticate with crates.io
+        id: auth
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.mode == 'auth-check') ||
+          steps.check.outputs.should_publish == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish sorane-trust
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo +1.96.0 publish --locked --all-features --registry crates-io
