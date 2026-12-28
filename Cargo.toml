@@ -10,6 +10,7 @@ repository = "https://github.com/sorane-dev/trust"
 readme = "README.md"
 keywords = ["x509", "pki", "cms", "timestamp", "wasm"]
 categories = ["cryptography", "authentication", "wasm"]
+exclude = [".github/"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -23,7 +24,6 @@ verification = [
     "dep:cms",
     "dep:der",
     "dep:hex",
-    "dep:js-sys",
     "dep:rsa",
     "dep:sha2",
     "dep:sha3",
@@ -42,9 +42,6 @@ serde_json = "1"
 sha2 = { version = "0.11", default-features = false, features = ["oid"], optional = true }
 sha3 = { version = "0.11", default-features = false, optional = true }
 x509-cert = { version = "0.3.2", default-features = false, optional = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = { version = "=0.3.108", optional = true }
 
 [dev-dependencies]
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
