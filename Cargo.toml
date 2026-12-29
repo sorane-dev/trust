@@ -1,14 +1,14 @@
 [package]
 name = "sorane-trust"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"
-description = "Clean-room, Sans-IO pure-Rust X.509, PKI path validation, CMS SignedData, RFC 3161 timestamp, LTV bundle, and Japanese public CA trust-anchor foundation"
+description = "Clean-room, Sans-IO pure-Rust X.509, PKI path validation, CMS/CAdES, RFC 3161 timestamp, EU Trust List / LoTE / JAdES, eIDAS qualification, EUDI Wallet, C2PA / COSE_Sign1, and Japanese public CA trust-anchor foundation"
 homepage = "https://sorane.dev"
 repository = "https://github.com/sorane-dev/trust"
 readme = "README.md"
-keywords = ["x509", "pki", "cms", "timestamp", "wasm"]
+keywords = ["x509", "pki", "eidas", "c2pa", "wasm"]
 categories = ["cryptography", "authentication", "wasm"]
 exclude = [".github/"]
 
