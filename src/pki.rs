@@ -34,6 +34,7 @@ const QC_STATEMENTS_EXT: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.
 const SERVER_AUTH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
 const CODE_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.3");
 const OCSP_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.9");
+const C2PA_CLAIM_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.4.1.62558.2.1");
 
 /// Extended Key Usage validation policy for document-signing certificates.
 #[non_exhaustive]
@@ -49,6 +50,10 @@ pub enum SigningEkuPolicy {
     /// (`1.3.6.1.4.1.311.10.3.12`), `anyExtendedKeyUsage`, or qualified certificates asserting
     /// `contentCommitment` (`nonRepudiation`) + `QCStatements` without incompatible EKUs.
     EidasQualified,
+    /// C2PA Technical Specification 2.2–2.5 Claim Signing profile: leaf certificates MUST carry
+    /// a non-empty EKU extension containing `c2pa-kp-claimSigning` (`1.3.6.1.4.1.62558.2.1`)
+    /// and MUST NOT include `anyExtendedKeyUsage` (`2.5.29.37.0`).
+    C2paClaimSigning,
 }
 
 #[derive(Clone, Copy)]
@@ -133,6 +138,14 @@ impl CertificateValidationOptions {
         self.allow_end_entity_trust_anchors = true;
         self.eku_policy = SigningEkuPolicy::EidasQualified;
         self.revocation_freshness_max_age_seconds = Some(86_400);
+        self
+    }
+
+    /// Configure C2PA Technical Specification 2.2–2.5 Claim Signing defaults
+    /// ([`SigningEkuPolicy::C2paClaimSigning`], requiring `c2pa-kp-claimSigning` EKU
+    /// and rejecting `anyExtendedKeyUsage`).
+    pub fn with_c2pa_defaults(mut self) -> Self {
+        self.eku_policy = SigningEkuPolicy::C2paClaimSigning;
         self
     }
 }
@@ -974,6 +987,25 @@ fn allows_signing<P: x509_cert::certificate::Profile>(
     leaf: bool,
     eku_policy: SigningEkuPolicy,
 ) -> bool {
+    if matches!(purpose, SigningPurpose::Document)
+        && matches!(eku_policy, SigningEkuPolicy::C2paClaimSigning)
+    {
+        return match tbs.get_extension::<ExtendedKeyUsage>() {
+            Ok(Some((_, usages))) => {
+                if leaf {
+                    !usages.0.is_empty()
+                        && usages.0.contains(&C2PA_CLAIM_SIGNING)
+                        && !usages.0.contains(&ANY_EXTENDED_KEY_USAGE)
+                } else {
+                    usages.0.contains(&C2PA_CLAIM_SIGNING)
+                        || usages.0.contains(&ANY_EXTENDED_KEY_USAGE)
+                }
+            }
+            Ok(None) => !leaf,
+            Err(_) => false,
+        };
+    }
+
     match tbs.get_extension::<ExtendedKeyUsage>() {
         result if leaf && matches!(purpose, SigningPurpose::Timestamp) => {
             matches!(result, Ok(Some((true, usages))) if usages.0.as_slice() == [TIME_STAMPING])

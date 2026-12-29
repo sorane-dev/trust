@@ -457,12 +457,12 @@ fn verify_parsed_jades_with_cert(
     })
 }
 
-/// Convert IEEE P1363 fixed-width `(r || s)` ECDSA JWS signature to ASN.1 DER `Ecdsa-Sig-Value`.
+/// Convert IEEE P1363 fixed-width `(r || s)` ECDSA JWS/COSE signature to ASN.1 DER `Ecdsa-Sig-Value`.
 #[cfg(feature = "verification")]
-fn p1363_to_der_ecdsa_sig(raw: &[u8], coord_len: usize) -> Result<Vec<u8>, TrustError> {
+pub(crate) fn p1363_to_der_ecdsa_sig(raw: &[u8], coord_len: usize) -> Result<Vec<u8>, TrustError> {
     if raw.len() != coord_len * 2 {
         return Err(TrustError::CertificateValidation(format!(
-            "invalid ECDSA JWS signature length: expected {}, got {}",
+            "invalid ECDSA signature length: expected {}, got {}",
             coord_len * 2,
             raw.len()
         )));
@@ -508,7 +508,7 @@ fn push_der_len(len: usize, out: &mut Vec<u8>) {
 }
 
 #[cfg(feature = "verification")]
-fn rsassa_pss_alg_id(
+pub(crate) fn rsassa_pss_alg_id(
     hash_oid_str: &str,
     salt_len: u8,
 ) -> Result<x509_cert::spki::AlgorithmIdentifierOwned, TrustError> {

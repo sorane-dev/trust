@@ -205,6 +205,10 @@ pub enum TrustServiceCategory {
     WrpRegistrationProvider,
     /// EUDI Wallet Registrar (`19602/SvcType/Registrar`).
     Registrar,
+    /// C2PA Conformance Trust List Claim-Signing CA (`C2PA-TRUST-LIST`).
+    C2paClaimSigningCa,
+    /// C2PA Conformance TSA Trust List Time-Stamping Authority (`C2PA-TSA-TRUST-LIST`).
+    C2paTsa,
     /// Unclassified service type URI.
     Other,
 }
@@ -283,6 +287,10 @@ impl TrustServiceCategory {
             Self::WrpRegistrationProvider
         } else if lower.contains("/registrar") {
             Self::Registrar
+        } else if lower.contains("c2pa") && (lower.contains("tsa") || lower.contains("timestamp")) {
+            Self::C2paTsa
+        } else if lower.contains("c2pa") {
+            Self::C2paClaimSigningCa
         } else {
             Self::Other
         }
@@ -316,18 +324,28 @@ impl TrustServiceCategory {
             Self::WrpAccessCa => "RP アクセス証明書認証局 (WRPAC)",
             Self::WrpRegistrationProvider => "RP 登録証明書発行者 (WRPRC)",
             Self::Registrar => "RP 登録機関 (Registrar)",
+            Self::C2paClaimSigningCa => "C2PA Claim 署名認証局 (C2PA CA)",
+            Self::C2paTsa => "C2PA タイムスタンプ局 (C2PA TSA)",
             Self::Other => "その他トラストサービス",
         }
     }
 
     /// Return true if this service issues signing/seal certificates.
     pub const fn is_ca(&self) -> bool {
-        matches!(self, Self::CaQc | Self::CaPkc | Self::NationalRootCaQc)
+        matches!(
+            self,
+            Self::CaQc | Self::CaPkc | Self::NationalRootCaQc | Self::C2paClaimSigningCa
+        )
     }
 
     /// Return true if this service issues RFC 3161 timestamps.
     pub const fn is_tsa(&self) -> bool {
-        matches!(self, Self::TsaQtst | Self::Tsa)
+        matches!(self, Self::TsaQtst | Self::Tsa | Self::C2paTsa)
+    }
+
+    /// Return true if this service type belongs to the C2PA Conformance Trust List ecosystem.
+    pub const fn is_c2pa_service(&self) -> bool {
+        matches!(self, Self::C2paClaimSigningCa | Self::C2paTsa)
     }
 
     /// Return true if this service type represents an eIDAS qualified trust service.
@@ -379,9 +397,9 @@ pub enum TrustServiceState {
     /// Under supervision (`.../undersupervision`).
     UnderSupervision,
     /// Listed in an ETSI TS 119 602 LoTE profile where `ServiceStatus` is intentionally omitted
-    /// (for example, Annex D PID Providers) and presence in the verified list indicates active status.
+    /// (for example, Annex D PID Providers) or explicitly marked `"trusted"` (C2PA Trust List).
     Listed,
-    /// Withdrawn or ceased (`.../withdrawn`).
+    /// Withdrawn or ceased (`.../withdrawn` or `"untrusted"`).
     Withdrawn,
     /// Deprecated at national level (`.../deprecatedatnationallevel`).
     DeprecatedAtNationalLevel,
@@ -392,7 +410,7 @@ pub enum TrustServiceState {
 }
 
 impl TrustServiceState {
-    /// Classify a standard ETSI `ServiceStatus` URI.
+    /// Classify a standard ETSI `ServiceStatus` URI (or C2PA LoTE `"trusted"`/`"untrusted"` value).
     pub fn from_etsi_uri(uri: &str) -> Self {
         let lower = uri.trim().trim_end_matches('/').to_ascii_lowercase();
         if lower.ends_with("/granted") {
@@ -405,7 +423,12 @@ impl TrustServiceState {
             Self::Accredited
         } else if lower.ends_with("/undersupervision") {
             Self::UnderSupervision
-        } else if lower.ends_with("/withdrawn") {
+        } else if lower == "trusted" || lower.ends_with("/trusted") {
+            Self::Listed
+        } else if lower.ends_with("/withdrawn")
+            || lower == "untrusted"
+            || lower.ends_with("/untrusted")
+        {
             Self::Withdrawn
         } else if lower.ends_with("/deprecatedatnationallevel") {
             Self::DeprecatedAtNationalLevel
@@ -1778,6 +1801,70 @@ fn normalize_hex_key(raw: &str) -> String {
         .filter(|c| !c.is_ascii_whitespace() && *c != ':')
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+/// Maximum number of PEM `CERTIFICATE` blocks parsed in a single bundle.
+pub const MAX_PEM_CERTIFICATES: usize = 4_096;
+
+/// Parse one or more `-----BEGIN CERTIFICATE-----` PEM blocks into deduplicated X.509 DER
+/// certificates with bounded size and count limits.
+///
+/// Useful for ingesting PEM trust anchor bundles such as `C2PA-TRUST-LIST.pem`,
+/// `C2PA-TSA-TRUST-LIST.pem`, or CAWG identity trust stores without external PEM crates.
+pub fn parse_pem_certificates(pem: &str) -> Result<Vec<Vec<u8>>, TrustError> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+
+    if pem.len() > 64 * 1024 * 1024 {
+        return Err(TrustError::SizeLimit(
+            "PEM certificate bundle exceeds 64 MiB limit".into(),
+        ));
+    }
+
+    let mut ders: Vec<Vec<u8>> = Vec::new();
+    let mut rest = pem;
+    while let Some(start_idx) = rest.find(BEGIN) {
+        if ders.len() >= MAX_PEM_CERTIFICATES {
+            return Err(TrustError::SizeLimit(format!(
+                "PEM bundle exceeds {MAX_PEM_CERTIFICATES} certificates"
+            )));
+        }
+        let after_begin = &rest[start_idx + BEGIN.len()..];
+        let Some(end_idx) = after_begin.find(END) else {
+            return Err(TrustError::CertificateValidation(
+                "unterminated PEM CERTIFICATE block".into(),
+            ));
+        };
+        let b64_body: String = after_begin[..end_idx]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        let der = crate::hash::decode_standard_base64(&b64_body).ok_or_else(|| {
+            TrustError::CertificateValidation("invalid Base64 inside PEM CERTIFICATE block".into())
+        })?;
+        if der.is_empty() || der.len() > crate::x509::MAX_CERT_DER_BYTES {
+            return Err(TrustError::SizeLimit(format!(
+                "PEM certificate DER size {} is out of bounds",
+                der.len()
+            )));
+        }
+        if parse_x509_der(&der).is_none() {
+            return Err(TrustError::CertificateValidation(
+                "PEM block does not contain a valid X.509 DER certificate".into(),
+            ));
+        }
+        if !ders.iter().any(|existing| existing == &der) {
+            ders.push(der);
+        }
+        rest = &after_begin[end_idx + END.len()..];
+    }
+
+    if ders.is_empty() {
+        return Err(TrustError::CertificateValidation(
+            "no PEM CERTIFICATE blocks found".into(),
+        ));
+    }
+    Ok(ders)
 }
 
 #[cfg(test)]

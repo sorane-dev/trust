@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod c2pa;
 #[cfg(feature = "verification")]
 pub mod cades;
 #[cfg(feature = "verification")]
@@ -15,6 +16,7 @@ pub mod certificate;
 pub mod cms;
 #[cfg(feature = "verification")]
 pub mod cms_sign;
+pub mod cose;
 pub mod eidas;
 pub mod error;
 pub mod eudi;
@@ -32,6 +34,14 @@ pub mod trust_list;
 pub mod validation;
 pub mod x509;
 
+pub use c2pa::{
+    C2PA_OID_ASSURANCE_LEVEL_1, C2PA_OID_ASSURANCE_LEVEL_2, C2PA_OID_ASSURANCE_LEVEL_EXT,
+    C2PA_OID_CERT_POLICY, C2PA_OID_CPL_RECORD_ID_EXT, C2PA_OID_EKU_CLAIM_SIGNING,
+    C2PA_TRUST_LIST_JSON_URL, C2PA_TRUST_LIST_PEM_URL, C2PA_TSA_TRUST_LIST_JSON_URL,
+    C2PA_TSA_TRUST_LIST_PEM_URL, C2paAssuranceLevel, C2paCertProfileReport, C2paCertRole,
+    inspect_c2pa_cert_profile, load_c2pa_trust_lists_into_pool, parse_c2pa_trust_list_json,
+    parse_c2pa_trust_list_pem,
+};
 #[cfg(feature = "verification")]
 pub use cades::{
     CadesLevel, CadesSignedAttributes, CadesUnsignedArtifacts, CadesVerificationReport,
@@ -43,6 +53,12 @@ pub use cms_sign::{
     build_timestamp_req_der, prepare_detached_cms, prepare_detached_cms_slices, sign_detached_cms,
     sign_detached_cms_slices,
 };
+pub use cose::{
+    CoseAlgorithm, MAX_COSE_BYTES, ParsedCoseSign1, build_c2pa_countersign_tbs,
+    build_cose_sign1_tbs, parse_cose_sign1,
+};
+#[cfg(feature = "verification")]
+pub use cose::{CoseSign1VerificationReport, verify_cose_sign1};
 pub use eidas::{
     CertificateQualification, CertificateQualificationInput, CertificateQualificationReport,
     CryptoPolicy, CryptoSuitability, EidasValidationReport, EtsiMainIndication, EtsiSubIndication,
@@ -80,12 +96,12 @@ pub use trust_anchors::{
 pub use trust_list::{
     AdditionalServiceInfo, CriteriaCombinator, EIDAS_ENFORCEMENT_UNIX_SECONDS,
     ETSI_TSL_TYPE_EU_GENERIC, ETSI_TSL_TYPE_EU_LOTL, EU_LOTL_URL, EU_THIRD_COUNTRIES_LOTL_URL,
-    EffectiveServiceStatus, LotlPivotReport, LotlPivotStep, PinningEntry, QualificationCriteria,
-    QualificationQualifier, QualificationRule, ServiceDigitalIdentity, ServiceHistoryEntry,
-    ServiceInformationExtensions, TrustListFreshness, TrustListPointer, TrustListPool,
-    TrustListSnapshot, TrustListVerificationMeta, TrustServiceCategory, TrustServiceRecord,
-    TrustServiceState, VerifiedTrustList, parse_iso8601_utc_unix, verify_lotl_pivot_chain,
-    verify_pinned_der_entries,
+    EffectiveServiceStatus, LotlPivotReport, LotlPivotStep, MAX_PEM_CERTIFICATES, PinningEntry,
+    QualificationCriteria, QualificationQualifier, QualificationRule, ServiceDigitalIdentity,
+    ServiceHistoryEntry, ServiceInformationExtensions, TrustListFreshness, TrustListPointer,
+    TrustListPool, TrustListSnapshot, TrustListVerificationMeta, TrustServiceCategory,
+    TrustServiceRecord, TrustServiceState, VerifiedTrustList, parse_iso8601_utc_unix,
+    parse_pem_certificates, verify_lotl_pivot_chain, verify_pinned_der_entries,
 };
 #[cfg(feature = "verification")]
 pub use validation::{SignatureCheck, SignatureValidation, SignerTrust, VerifyOptions};
