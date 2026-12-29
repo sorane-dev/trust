@@ -13,7 +13,11 @@ use x509_cert::{
     },
 };
 
-use crate::x509::{X509CertSummary, parse_x509_der};
+use crate::x509::{
+    AuthorityAccessInfo, QcStatements, SemanticIdentifier, X509CertSummary,
+    extract_subject_semantic_identifiers_from_der, parse_authority_access_from_der,
+    parse_qc_statements_from_der, parse_x509_der,
+};
 
 /// Certificate attributes for inspection, independent of certificate path validation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +44,15 @@ pub struct EmbeddedCertificate {
     pub subject_key_identifier: Option<String>,
     /// Authority Key Identifier's key identifier, if present.
     pub authority_key_identifier: Option<String>,
+    /// Parsed ETSI EN 319 412-5 `QCStatements` extension, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc_statements: Option<QcStatements>,
+    /// Structured ETSI EN 319 412-1 semantic identifiers extracted from Subject DN.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_identifiers: Vec<SemanticIdentifier>,
+    /// AIA (OCSP / CA Issuers) and CDP (CRL) distribution URIs, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_access: Option<AuthorityAccessInfo>,
 }
 
 impl EmbeddedCertificate {
@@ -107,6 +120,9 @@ impl EmbeddedCertificate {
                 .ok()
                 .flatten()
                 .and_then(|(_, value)| value.key_identifier.map(|id| hex::encode(id.as_bytes()))),
+            qc_statements: parse_qc_statements_from_der(der),
+            semantic_identifiers: extract_subject_semantic_identifiers_from_der(der),
+            authority_access: parse_authority_access_from_der(der),
         })
     }
 

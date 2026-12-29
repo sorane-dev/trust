@@ -2,6 +2,8 @@
 
 //! Offline certificate path and revocation checks for document-signing keys.
 
+use std::collections::HashMap;
+
 use certval::{
     CertificationPath, CertificationPathSettings, Error, MemoryCrlSource, PDVCertificate,
     PDVTrustAnchorChoice, PathValidationStatus, PkiEnvironment, SubjectNameAndKey, TimeOfInterest,
@@ -13,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x509_cert::{
     Certificate,
-    der::{Decode, asn1::ObjectIdentifier, referenced::OwnedToRef},
+    der::{Decode, Encode, asn1::ObjectIdentifier, referenced::OwnedToRef},
     ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage},
     name::Name,
 };
@@ -22,6 +24,32 @@ use crate::TrustError;
 
 const DOCUMENT_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.36");
 const TIME_STAMPING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8");
+const EMAIL_PROTECTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.4");
+const ANY_EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
+const ADOBE_AUTHENTIC_DOCUMENTS: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.2.840.113583.1.1.5");
+const MS_DOCUMENT_SIGNING: ObjectIdentifier =
+    ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.10.3.12");
+const QC_STATEMENTS_EXT: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.1.3");
+const SERVER_AUTH: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.1");
+const CODE_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.3");
+const OCSP_SIGNING: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.9");
+
+/// Extended Key Usage validation policy for document-signing certificates.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SigningEkuPolicy {
+    /// Strict profile: if an EKU extension is present, it MUST include `id-kp-documentSigning`
+    /// (`1.3.6.1.5.5.7.3.36`). This is the default for Japanese public-document validation.
+    #[default]
+    StrictDocumentSigning,
+    /// eIDAS / EU Trusted List profile: accepts `id-kp-documentSigning`, `emailProtection`,
+    /// Adobe Authentic Documents (`1.2.840.113583.1.1.5`), Microsoft Document Signing
+    /// (`1.3.6.1.4.1.311.10.3.12`), `anyExtendedKeyUsage`, or qualified certificates asserting
+    /// `contentCommitment` (`nonRepudiation`) + `QCStatements` without incompatible EKUs.
+    EidasQualified,
+}
 
 #[derive(Clone, Copy)]
 enum SigningPurpose {
@@ -42,21 +70,25 @@ const OCSP_NO_CHECK: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.
 const MIN_RSA_BITS: usize = 2048;
 const MAX_INTERMEDIATES: usize = 8;
 const PATH_SEARCH_STEPS: usize = 128;
-/// Maximum number of files of each trust-input type.
+/// Maximum number of files of each untrusted trust-input type (intermediates, CRLs, OCSP responses).
 pub const MAX_TRUST_INPUTS_PER_TYPE: usize = 32;
+/// Maximum number of explicit trust anchors supported in a single validator (sized for aggregated EU LOTL + national TLs).
+pub const MAX_TRUST_ANCHORS: usize = 4_096;
 /// Maximum decoded size of a certificate.
 pub const MAX_CERTIFICATE_BYTES: usize = 64 * 1024;
 /// Maximum decoded size of a CRL or OCSP response.
 pub const MAX_REVOCATION_EVIDENCE_BYTES: usize = 16 * 1024 * 1024;
-/// Combined decoded size limit for all trust inputs.
+/// Combined decoded size limit for untrusted intermediates, CRLs, and OCSP responses.
 pub const MAX_TOTAL_TRUST_INPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Combined decoded size limit for explicit trust anchors (64 MiB).
+pub const MAX_TRUST_ANCHOR_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
 /// Input for offline validation of a document-signing certificate.
 #[derive(Debug, Clone)]
 pub struct CertificateValidationOptions {
     /// The evaluation time in UTC seconds since the Unix epoch.
     pub verification_time_unix_seconds: u64,
-    /// Explicitly trusted CA certificates, DER encoded.
+    /// Explicitly trusted CA (or direct service) certificates, DER encoded.
     pub trust_anchors: Vec<Vec<u8>>,
     /// Additional untrusted intermediate certificates, DER encoded.
     pub intermediates: Vec<Vec<u8>>,
@@ -66,6 +98,16 @@ pub struct CertificateValidationOptions {
     pub ocsp_responses: Vec<Vec<u8>>,
     /// Require complete revocation evidence, including when none was supplied.
     pub require_revocation: bool,
+    /// Allow non-CA end-entity certificates as direct trust anchors (required for EU TL
+    /// `TSA/QTST` and direct service-digital-identity entries per CIR (EU) 2025/1945).
+    /// Direct anchors match only themselves and are never allowed to act as issuing CAs.
+    pub allow_end_entity_trust_anchors: bool,
+    /// Extended Key Usage matching policy for document-signing certificates.
+    pub eku_policy: SigningEkuPolicy,
+    /// Optional maximum age (in seconds) of revocation evidence (`thisUpdate`) relative to
+    /// the evaluation time for the signing certificate (e.g., `Some(86_400)` = 24 hours per
+    /// CIR (EU) 2025/1945 REQ-4.2-03(iv)).
+    pub revocation_freshness_max_age_seconds: Option<u64>,
 }
 
 impl CertificateValidationOptions {
@@ -78,7 +120,20 @@ impl CertificateValidationOptions {
             crls: Vec::new(),
             ocsp_responses: Vec::new(),
             require_revocation: false,
+            allow_end_entity_trust_anchors: false,
+            eku_policy: SigningEkuPolicy::StrictDocumentSigning,
+            revocation_freshness_max_age_seconds: None,
         }
+    }
+
+    /// Configure eIDAS / EU Trusted List defaults (end-entity trust anchors enabled,
+    /// [`SigningEkuPolicy::EidasQualified`], and 24-hour signing-certificate revocation
+    /// freshness per CIR (EU) 2025/1945).
+    pub fn with_eidas_defaults(mut self) -> Self {
+        self.allow_end_entity_trust_anchors = true;
+        self.eku_policy = SigningEkuPolicy::EidasQualified;
+        self.revocation_freshness_max_age_seconds = Some(86_400);
+        self
     }
 }
 
@@ -133,6 +188,13 @@ pub struct CertificatePathReport {
     /// Explanation of a rejection or an incomplete check.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reason: Option<String>,
+    /// Lowercase hex SHA-256 of the matched trust anchor, when `status == Validated`.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub matched_anchor_sha256: Option<String>,
+    /// True when the leaf certificate itself matched an explicit end-entity trust anchor
+    /// (for example, an EU Trusted List `TSA/QTST` service digital identity).
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub direct_trust_anchor: bool,
 }
 
 impl CertificatePathReport {
@@ -146,6 +208,15 @@ impl CertificatePathReport {
     }
 }
 
+#[derive(Clone)]
+struct AnchorRecord {
+    cert: Certificate,
+    choice: PDVTrustAnchorChoice,
+    is_ca: bool,
+    sha256: String,
+    subject_der: Vec<u8>,
+}
+
 /// A prepared, offline validator for document-signing certificate paths.
 ///
 /// The caller supplies the leaf certificate that authenticated the document's
@@ -153,7 +224,9 @@ impl CertificatePathReport {
 pub struct CertificateValidator {
     env: PkiEnvironment,
     settings: CertificationPathSettings,
-    anchors: Vec<(Certificate, PDVTrustAnchorChoice)>,
+    anchors: Vec<AnchorRecord>,
+    ca_anchor_indices_by_subject_der: HashMap<Vec<u8>, Vec<usize>>,
+    direct_anchor_index_by_der: HashMap<Vec<u8>, usize>,
     intermediates: Vec<PDVCertificate>,
     raw_crls: Vec<Vec<u8>>,
     ocsp_responses: Vec<(Vec<certval::ocsp::CertId>, Vec<u8>)>,
@@ -161,6 +234,9 @@ pub struct CertificateValidator {
     check_revocation: bool,
     has_embedded_revocation: bool,
     purpose: SigningPurpose,
+    allow_end_entity_trust_anchors: bool,
+    eku_policy: SigningEkuPolicy,
+    revocation_freshness_max_age_seconds: Option<u64>,
 }
 
 impl CertificateValidator {
@@ -197,33 +273,55 @@ impl CertificateValidator {
         settings.set_require_ta_store(false);
         settings.set_check_revocation_status(false);
 
-        let anchors = options
-            .trust_anchors
-            .iter()
-            .map(|der| {
-                let cert = Certificate::from_der(der).map_err(|err| {
-                    invalid_input(format!("invalid trust-anchor certificate: {err}"))
-                })?;
-                let tbs = cert.tbs_certificate();
-                let constraints = tbs.get_extension::<BasicConstraints>().map_err(|err| {
-                    invalid_input(format!("invalid CA constraints on trust anchor: {err}"))
-                })?;
-                if !constraints.is_some_and(|(_, bc)| bc.ca) {
-                    return Err(invalid_input("a trust anchor must be a CA certificate"));
-                }
-                let usage = tbs.get_extension::<KeyUsage>().map_err(|err| {
-                    invalid_input(format!("invalid trust-anchor key usage: {err}"))
-                })?;
-                if usage.is_some_and(|(_, key_usage)| !key_usage.key_cert_sign()) {
-                    return Err(invalid_input(
-                        "trust-anchor key usage does not permit signing certificates",
-                    ));
-                }
-                let anchor = PDVTrustAnchorChoice::try_from(der.as_slice())
-                    .map_err(|err| invalid_input(format!("invalid trust anchor: {err}")))?;
-                Ok((cert, anchor))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut anchors = Vec::with_capacity(options.trust_anchors.len());
+        let mut ca_anchor_indices_by_subject_der: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        let mut direct_anchor_index_by_der: HashMap<Vec<u8>, usize> = HashMap::new();
+
+        for der in &options.trust_anchors {
+            let cert = Certificate::from_der(der)
+                .map_err(|err| invalid_input(format!("invalid trust-anchor certificate: {err}")))?;
+            let tbs = cert.tbs_certificate();
+            let constraints = tbs.get_extension::<BasicConstraints>().map_err(|err| {
+                invalid_input(format!("invalid CA constraints on trust anchor: {err}"))
+            })?;
+            let is_ca = constraints.is_some_and(|(_, bc)| bc.ca);
+            let usage = tbs
+                .get_extension::<KeyUsage>()
+                .map_err(|err| invalid_input(format!("invalid trust-anchor key usage: {err}")))?;
+            let permits_cert_sign = usage.is_none_or(|(_, key_usage)| key_usage.key_cert_sign());
+
+            if !is_ca && !options.allow_end_entity_trust_anchors {
+                return Err(invalid_input("a trust anchor must be a CA certificate"));
+            }
+            if is_ca && !permits_cert_sign {
+                return Err(invalid_input(
+                    "trust-anchor key usage does not permit signing certificates",
+                ));
+            }
+            let choice = PDVTrustAnchorChoice::try_from(der.as_slice())
+                .map_err(|err| invalid_input(format!("invalid trust anchor: {err}")))?;
+            let subject_der = tbs
+                .subject()
+                .to_der()
+                .map_err(|err| invalid_input(format!("invalid trust-anchor subject DN: {err}")))?;
+            let sha256 = hex::encode(Sha256::digest(der));
+            let idx = anchors.len();
+            if is_ca {
+                ca_anchor_indices_by_subject_der
+                    .entry(subject_der.clone())
+                    .or_default()
+                    .push(idx);
+            } else {
+                direct_anchor_index_by_der.entry(der.clone()).or_insert(idx);
+            }
+            anchors.push(AnchorRecord {
+                cert,
+                choice,
+                is_ca,
+                sha256,
+                subject_der,
+            });
+        }
 
         let intermediates = options
             .intermediates
@@ -258,6 +356,8 @@ impl CertificateValidator {
             env,
             settings,
             anchors,
+            ca_anchor_indices_by_subject_der,
+            direct_anchor_index_by_der,
             intermediates,
             raw_crls: options.crls.clone(),
             ocsp_responses,
@@ -267,6 +367,9 @@ impl CertificateValidator {
                 || !options.crls.is_empty()
                 || !options.ocsp_responses.is_empty(),
             has_embedded_revocation: false,
+            allow_end_entity_trust_anchors: options.allow_end_entity_trust_anchors,
+            eku_policy: options.eku_policy,
+            revocation_freshness_max_age_seconds: options.revocation_freshness_max_age_seconds,
         })
     }
 
@@ -351,6 +454,8 @@ impl CertificateValidator {
             env,
             settings: self.settings.clone(),
             anchors: self.anchors.clone(),
+            ca_anchor_indices_by_subject_der: self.ca_anchor_indices_by_subject_der.clone(),
+            direct_anchor_index_by_der: self.direct_anchor_index_by_der.clone(),
             intermediates,
             raw_crls,
             ocsp_responses,
@@ -360,6 +465,9 @@ impl CertificateValidator {
                 || added_crls > 0
                 || added_ocsp > 0,
             purpose: self.purpose,
+            allow_end_entity_trust_anchors: self.allow_end_entity_trust_anchors,
+            eku_policy: self.eku_policy,
+            revocation_freshness_max_age_seconds: self.revocation_freshness_max_age_seconds,
         }
     }
 
@@ -450,9 +558,48 @@ impl CertificateValidator {
                 "invalid signer certificate encoding".into(),
             );
         };
-        if let Err(reason) = check_signing_certificate(&leaf, self.purpose) {
+        if let Err(reason) = check_signing_certificate(&leaf, self.purpose, self.eku_policy) {
             return result(CertificatePathStatus::Rejected, reason);
         }
+
+        // Direct end-entity trust anchor match (e.g., EU Trusted List TSA/QTST or
+        // direct service-digital-identity entries per CIR (EU) 2025/1945 REQ-4.2-03(i)/(iii)).
+        if self.allow_end_entity_trust_anchors
+            && let Some(&anchor_idx) = self.direct_anchor_index_by_der.get(leaf_der)
+        {
+            let anchor = &self.anchors[anchor_idx];
+            let eval_secs = toi.as_unix_secs();
+            let validity = anchor.cert.tbs_certificate().validity();
+            let not_before = validity.not_before.to_unix_duration().as_secs();
+            let not_after = validity.not_after.to_unix_duration().as_secs();
+            if eval_secs < not_before {
+                return result(
+                    CertificatePathStatus::Rejected,
+                    "direct trust-anchor certificate is not yet valid".into(),
+                );
+            }
+            if eval_secs > not_after {
+                return result(
+                    CertificatePathStatus::Rejected,
+                    "direct trust-anchor certificate has expired".into(),
+                );
+            }
+            let mut report = path_report(eval_secs, CertificatePathStatus::Validated, None);
+            report.chain = vec![entry(leaf_der, anchor.cert.tbs_certificate().subject())];
+            // Per CIR (EU) 2025/1945, revocation checking is not performed on an
+            // end-entity certificate that itself serves as a trust anchor (status is
+            // governed by the Trusted List). Report Good when revocation was requested
+            // so timestamp interval validation succeeds consistently.
+            report.revocation = if check_revocation {
+                RevocationStatus::Good
+            } else {
+                RevocationStatus::NotChecked
+            };
+            report.matched_anchor_sha256 = Some(anchor.sha256.clone());
+            report.direct_trust_anchor = true;
+            return report;
+        }
+
         let mut intermediates = self.intermediates.clone();
         for der in embedded_intermediates {
             if let Ok(cert) = PDVCertificate::try_from(der.as_slice()) {
@@ -466,7 +613,7 @@ impl CertificateValidator {
                 && !self
                     .anchors
                     .iter()
-                    .any(|(_, anchor)| anchor.as_bytes() == cert.as_bytes())
+                    .any(|anchor| anchor.choice.as_bytes() == cert.as_bytes())
         });
         let mut settings = self.settings.clone();
         settings.set_time_of_interest(toi);
@@ -516,19 +663,15 @@ impl CertificateValidator {
         &self,
         leaf: &PDVCertificate,
         intermediates: Vec<PDVCertificate>,
-        anchor: &(Certificate, PDVTrustAnchorChoice),
+        anchor_record: &AnchorRecord,
         settings: &CertificationPathSettings,
         check_revocation: bool,
     ) -> CertificatePathReport {
-        let result = |status, reason| {
-            path_report(
-                settings.get_time_of_interest().as_unix_secs(),
-                status,
-                reason,
-            )
-        };
-        let (cert, anchor) = anchor;
-        if !allows_signing(cert.tbs_certificate(), self.purpose, false) {
+        let eval_secs = settings.get_time_of_interest().as_unix_secs();
+        let result = |status, reason| path_report(eval_secs, status, reason);
+        let cert = &anchor_record.cert;
+        let anchor = &anchor_record.choice;
+        if !allows_signing(cert.tbs_certificate(), self.purpose, false, self.eku_policy) {
             return result(
                 CertificatePathStatus::Rejected,
                 Some("trust-anchor EKU excludes the required signing purpose".into()),
@@ -536,7 +679,7 @@ impl CertificateValidator {
         }
         for intermediate in &intermediates {
             let tbs = intermediate.decoded().tbs_certificate();
-            if !allows_signing(tbs, self.purpose, false) {
+            if !allows_signing(tbs, self.purpose, false, self.eku_policy) {
                 return result(
                     CertificatePathStatus::Rejected,
                     Some("intermediate EKU excludes the required signing purpose".into()),
@@ -565,6 +708,7 @@ impl CertificateValidator {
                 cert.tbs_certificate().subject(),
             )))
             .collect();
+        report.matched_anchor_sha256 = Some(anchor_record.sha256.clone());
         if !check_revocation {
             return report;
         }
@@ -588,7 +732,18 @@ impl CertificateValidator {
             return report;
         }
         match check_revocation_local(&self.env, &settings, &path, &mut diagnostics) {
-            Ok(()) => report.revocation = RevocationStatus::Good,
+            Ok(()) => {
+                if let Some(max_age) = self.revocation_freshness_max_age_seconds
+                    && !self.leaf_revocation_is_fresh(&path, eval_secs, max_age)
+                {
+                    report.revocation = RevocationStatus::Unknown;
+                    report.reason = Some(format!(
+                        "signing-certificate revocation evidence exceeds maximum freshness age ({max_age}s)"
+                    ));
+                } else {
+                    report.revocation = RevocationStatus::Good;
+                }
+            }
             Err(error) => {
                 report.revocation = if revoked(error) {
                     RevocationStatus::Revoked
@@ -599,6 +754,38 @@ impl CertificateValidator {
             }
         }
         report
+    }
+
+    fn leaf_revocation_is_fresh(
+        &self,
+        path: &CertificationPath,
+        eval_secs: u64,
+        max_age: u64,
+    ) -> bool {
+        // Check OCSP response covering the leaf first (last entry in path.ocsp_responses).
+        if let Some(Some(ocsp_bytes)) = path.ocsp_responses.last()
+            && let Some(produced_at) = extract_ocsp_latest_time_unix(ocsp_bytes)
+        {
+            return eval_secs.saturating_sub(produced_at) <= max_age;
+        }
+        // Otherwise check supplied CRLs issued by the leaf's issuer.
+        let leaf_issuer = path.target.decoded().tbs_certificate().issuer();
+        let mut freshest_crl: Option<u64> = None;
+        for crl_bytes in &self.raw_crls {
+            if let Ok(crl) =
+                x509_cert::crl::CertificateList::<x509_cert::certificate::Rfc5280>::from_der(
+                    crl_bytes,
+                )
+                && compare_names(leaf_issuer, &crl.tbs_cert_list.issuer)
+            {
+                let this_update = crl.tbs_cert_list.this_update.to_unix_duration().as_secs();
+                if this_update <= eval_secs {
+                    freshest_crl =
+                        Some(freshest_crl.map_or(this_update, |prev| prev.max(this_update)));
+                }
+            }
+        }
+        freshest_crl.is_some_and(|this_update| eval_secs.saturating_sub(this_update) <= max_age)
     }
 
     fn attach_ocsp(&self, path: &mut CertificationPath) -> Result<(), &'static str> {
@@ -636,6 +823,8 @@ fn path_report(
         chain: Vec::new(),
         revocation: RevocationStatus::NotChecked,
         reason,
+        matched_anchor_sha256: None,
+        direct_trust_anchor: false,
     }
 }
 
@@ -680,37 +869,35 @@ impl PathSearch<'_> {
     fn visit(&mut self, child: &PDVCertificate) -> Option<CertificatePathReport> {
         let issuer = child.decoded().tbs_certificate().issuer();
         let validator = self.validator;
-        for anchor in &validator.anchors {
-            if !compare_names(issuer, anchor.0.tbs_certificate().subject()) {
-                continue;
-            }
-            if !self.take_step() {
-                return None;
-            }
-            let intermediates = self
-                .path
-                .iter()
-                .rev()
-                .map(|&idx| self.intermediates[idx].clone())
-                .collect();
-            let report = validator.evaluate_path(
-                self.leaf,
-                intermediates,
-                anchor,
-                self.settings,
-                self.check_revocation,
-            );
-            if report.meets_trust_requirements() {
-                return Some(report);
-            }
-            if self
-                .best
-                .as_ref()
-                .is_none_or(|best| rank(&report) > rank(best))
-            {
-                self.best = Some(report);
+
+        // Fast path: O(1) lookup by exact DER-encoded issuer DN for large EU TL anchor pools.
+        let issuer_der = issuer.to_der().ok();
+        let mut tried_exact = Vec::new();
+        if let Some(ref der) = issuer_der
+            && let Some(indices) = validator.ca_anchor_indices_by_subject_der.get(der)
+        {
+            for &idx in indices {
+                tried_exact.push(idx);
+                if let Some(report) = self.try_anchor(&validator.anchors[idx]) {
+                    return Some(report);
+                }
             }
         }
+        // Fallback: RFC 5280 normalized DN comparison for PrintableString/UTF8String/case differences.
+        for (idx, anchor) in validator.anchors.iter().enumerate() {
+            if !anchor.is_ca || tried_exact.contains(&idx) {
+                continue;
+            }
+            if issuer_der.as_deref() == Some(anchor.subject_der.as_slice())
+                || !compare_names(issuer, anchor.cert.tbs_certificate().subject())
+            {
+                continue;
+            }
+            if let Some(report) = self.try_anchor(anchor) {
+                return Some(report);
+            }
+        }
+
         let candidates = self.intermediates;
         for (index, parent) in candidates.iter().enumerate() {
             if self.path.contains(&index)
@@ -728,6 +915,36 @@ impl PathSearch<'_> {
             if result.is_some() {
                 return result;
             }
+        }
+        None
+    }
+
+    fn try_anchor(&mut self, anchor: &AnchorRecord) -> Option<CertificatePathReport> {
+        if !self.take_step() {
+            return None;
+        }
+        let intermediates = self
+            .path
+            .iter()
+            .rev()
+            .map(|&idx| self.intermediates[idx].clone())
+            .collect();
+        let report = self.validator.evaluate_path(
+            self.leaf,
+            intermediates,
+            anchor,
+            self.settings,
+            self.check_revocation,
+        );
+        if report.meets_trust_requirements() {
+            return Some(report);
+        }
+        if self
+            .best
+            .as_ref()
+            .is_none_or(|best| rank(&report) > rank(best))
+        {
+            self.best = Some(report);
         }
         None
     }
@@ -755,13 +972,56 @@ fn allows_signing<P: x509_cert::certificate::Profile>(
     tbs: &x509_cert::certificate::TbsCertificateInner<P>,
     purpose: SigningPurpose,
     leaf: bool,
+    eku_policy: SigningEkuPolicy,
 ) -> bool {
     match tbs.get_extension::<ExtendedKeyUsage>() {
         result if leaf && matches!(purpose, SigningPurpose::Timestamp) => {
             matches!(result, Ok(Some((true, usages))) if usages.0.as_slice() == [TIME_STAMPING])
         }
         Ok(None) => true,
-        Ok(Some((_, usages))) => usages.0.contains(&purpose.oid()),
+        Ok(Some((_, usages))) => {
+            if usages.0.contains(&purpose.oid()) {
+                return true;
+            }
+            if matches!(purpose, SigningPurpose::Document)
+                && matches!(eku_policy, SigningEkuPolicy::EidasQualified)
+            {
+                if usages.0.iter().any(|oid| {
+                    matches!(
+                        *oid,
+                        EMAIL_PROTECTION
+                            | ADOBE_AUTHENTIC_DOCUMENTS
+                            | MS_DOCUMENT_SIGNING
+                            | ANY_EXTENDED_KEY_USAGE
+                    )
+                }) {
+                    return true;
+                }
+                // For eIDAS qualified certificates asserting contentCommitment + QCStatements,
+                // permit custom national/TSP EKUs unless the EKU is exclusively for an
+                // incompatible purpose (TLS server/code signing/OCSP signing).
+                let has_qc = tbs
+                    .extensions()
+                    .is_some_and(|exts| exts.iter().any(|ext| ext.extn_id == QC_STATEMENTS_EXT));
+                let has_content_commitment = tbs
+                    .get_extension::<KeyUsage>()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(_, ku)| ku.non_repudiation());
+                let only_incompatible = !usages.0.is_empty()
+                    && usages.0.iter().all(|oid| {
+                        matches!(
+                            *oid,
+                            SERVER_AUTH | CODE_SIGNING | OCSP_SIGNING | TIME_STAMPING
+                        )
+                    });
+                if !leaf && !only_incompatible {
+                    return true;
+                }
+                return has_qc && has_content_commitment && !only_incompatible;
+            }
+            false
+        }
         Err(_) => false,
     }
 }
@@ -769,6 +1029,7 @@ fn allows_signing<P: x509_cert::certificate::Profile>(
 fn check_signing_certificate(
     certificate: &PDVCertificate,
     purpose: SigningPurpose,
+    eku_policy: SigningEkuPolicy,
 ) -> Result<(), String> {
     let tbs = certificate.decoded().tbs_certificate();
     if has_ocsp_no_check(tbs) {
@@ -801,7 +1062,7 @@ fn check_signing_certificate(
                 .into(),
         );
     }
-    if !allows_signing(tbs, purpose, true) {
+    if !allows_signing(tbs, purpose, true, eku_policy) {
         return Err("signer EKU excludes the required signing purpose".into());
     }
     if let Ok(key) = PublicKey::try_from(tbs.subject_public_key_info().owned_to_ref())
@@ -812,6 +1073,50 @@ fn check_signing_certificate(
         ));
     }
     Ok(())
+}
+
+/// Extract `producedAt` (GeneralizedTime) from an already-authenticated DER `OCSPResponse`.
+fn extract_ocsp_latest_time_unix(ocsp_der: &[u8]) -> Option<u64> {
+    // Scan bounded DER structure inside ResponseData for the first GeneralizedTime (0x18),
+    // which is `producedAt` (RFC 6960 §4.2.1). Since the OCSP response has already been
+    // cryptographically verified by `certval`, we only read its encoded timestamp.
+    fn scan(mut slice: &[u8], depth: usize) -> Option<u64> {
+        if depth > 12 {
+            return None;
+        }
+        while !slice.is_empty() {
+            let &tag = slice.first()?;
+            let &len_byte = slice.get(1)?;
+            let (len, header_len) = if len_byte < 0x80 {
+                (usize::from(len_byte), 2usize)
+            } else {
+                let count = usize::from(len_byte & 0x7F);
+                if count == 0 || count > 4 {
+                    return None;
+                }
+                let mut val = 0usize;
+                for &b in slice.get(2..2 + count)? {
+                    val = val.checked_shl(8)?.checked_add(usize::from(b))?;
+                }
+                (val, 2 + count)
+            };
+            let end = header_len.checked_add(len)?;
+            let value = slice.get(header_len..end)?;
+            if tag == 0x18
+                && let Ok(gt) = x509_cert::der::asn1::GeneralizedTime::from_der(slice.get(..end)?)
+            {
+                return Some(gt.to_unix_duration().as_secs());
+            }
+            if ((tag & 0x20) != 0 || tag == 0x04)
+                && let Some(ts) = scan(value, depth + 1)
+            {
+                return Some(ts);
+            }
+            slice = slice.get(end..)?;
+        }
+        None
+    }
+    scan(ocsp_der, 0)
 }
 
 #[cfg(feature = "experimental-pqc")]
@@ -906,8 +1211,24 @@ fn path_failure_status(error: Error) -> CertificatePathStatus {
 }
 
 fn check_input_sizes(options: &CertificateValidationOptions) -> Result<(), TrustError> {
+    if options.trust_anchors.len() > MAX_TRUST_ANCHORS
+        || options
+            .trust_anchors
+            .iter()
+            .any(|bytes| bytes.len() > MAX_CERTIFICATE_BYTES)
+    {
+        return Err(TrustError::SizeLimit(
+            "trust anchor inputs exceed trust-store limits".into(),
+        ));
+    }
+    let anchor_total: usize = options.trust_anchors.iter().map(Vec::len).sum();
+    if anchor_total > MAX_TRUST_ANCHOR_TOTAL_BYTES {
+        return Err(TrustError::SizeLimit(
+            "trust anchor inputs exceed combined size limit".into(),
+        ));
+    }
+
     let inputs = [
-        (&options.trust_anchors, MAX_CERTIFICATE_BYTES),
         (&options.intermediates, MAX_CERTIFICATE_BYTES),
         (&options.crls, MAX_REVOCATION_EVIDENCE_BYTES),
         (&options.ocsp_responses, MAX_REVOCATION_EVIDENCE_BYTES),

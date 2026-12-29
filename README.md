@@ -2,13 +2,14 @@
 
 Clean-room, `#![forbid(unsafe_code)]`, Sans-IO Rust foundation for:
 
-- **X.509 certificate inspection** (`parse_x509_der`, `parse_x509_base64`)
-- **Explicit offline PKI path & revocation validation** (`CertificateValidator`, `TimestampValidator`, optional experimental PQC ML-DSA / SLH-DSA via `experimental-pqc`)
+- **X.509 certificate inspection** (`parse_x509_der`, `parse_x509_base64`, `parse_qc_statements_from_der` for ETSI EN 319 412-5 `QCStatements`, `parse_semantic_identifier` for EN 319 412-1, `parse_authority_access_from_der` for AIA/CDP)
+- **Explicit offline PKI path & revocation validation** (`CertificateValidator`, `TimestampValidator`, large EU TL anchor pools up to `MAX_TRUST_ANCHORS`, direct end-entity trust anchors, configurable `SigningEkuPolicy`, revocation freshness checks, optional experimental PQC ML-DSA / SLH-DSA via `experimental-pqc`)
 - **CMS `SignedData` verification & Sans-IO detached CMS signing** (`CmsSigner`, `PreparedCmsSignature`, `sign_detached_cms`, `prepare_detached_cms`, ESS `signing-certificate-v2`, RFC 6211 `CMSAlgorithmProtection`)
 - **RFC 3161 timestamp request building & token verification** (`build_timestamp_req_der` with SHA-2 & SHA-3, `verify_timestamp_token`)
 - **Zero-upload LTV evidence bundles** (`LtvEvidenceBundle`, `LtvUpgradeRequest`)
-- **Format-agnostic Trust List model** (`TrustListSnapshot`, `TrustServiceRecord`, `TrustServiceCategory`, `TrustServiceState` — shared target for ETSI TS 119 612 XML via `sorane-xml` and ETSI TS 119 602 JSON LoTE without adding XML dependencies)
-- **Bundled Japanese public-document CA trust anchors** (`jp-trust-anchors`: GPKI / LGPKI / MOJ CRCA / JPKI)
+- **Format-agnostic Trust List & LoTE model** (`TrustListSnapshot`, `VerifiedTrustList`, `TrustListPool`, `ServiceHistoryEntry`, `ServiceInformationExtensions`, `verify_lotl_pivot_chain` — supporting ETSI TS 119 612 v2.4.1 / TLv6 via `sorane-xml` and ETSI TS 119 602 JSON LoTE + Compact JAdES Baseline B via `parse_lote_json` / `verify_and_parse_jades_lote` with zero XML dependencies)
+- **eIDAS qualification & ETSI validation report IR** (`determine_certificate_qualification`, `evaluate_eidas_signature`, `determine_timestamp_qualification`, `EidasValidationReport`, `CryptoPolicy` aligned with ETSI TS 119 615, TS 119 172-4, EN 319 102-1, TS 119 102-2, TS 119 312, and CIR (EU) 2025/1945)
+- **Bundled Japanese public-document CA trust anchors** (`jp-trust-anchors`: GPKI / LGPKI / MOJ CRCA / JPKI, also bridgeable into `TrustListPool` via `VerifiedTrustList::from_jp_bundled_presets`)
 
 Shared across [`sorane-pdf`](https://github.com/sorane-dev/pdf) (PAdES) and [`sorane-xml`](https://github.com/sorane-dev/xml) (XMLDSig / XAdES), with zero dependency on XML or PDF parsers and full `wasm32-unknown-unknown` compatibility.
 

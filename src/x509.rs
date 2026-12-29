@@ -558,3 +558,485 @@ fn b64_val(b: u8) -> Option<u8> {
         _ => None,
     }
 }
+
+/// Qualified Certificate type from ETSI EN 319 412-5 `id-etsi-qcs-QcType` (`0.4.0.1862.1.6`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QcType {
+    /// Qualified certificate for electronic signatures (`0.4.0.1862.1.6.1`).
+    ESign,
+    /// Qualified certificate for electronic seals (`0.4.0.1862.1.6.2`).
+    ESeal,
+    /// Qualified certificate for website authentication (`0.4.0.1862.1.6.3`).
+    Web,
+    /// Unrecognized `QcType` OID.
+    Other(String),
+}
+
+/// Monetary transaction limit from ETSI EN 319 412-5 `id-etsi-qcs-QcLimitValue` (`0.4.0.1862.1.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QcLimitValue {
+    /// ISO 4217 currency code (alphabetic such as `"EUR"` or numeric string such as `"978"`).
+    pub currency: String,
+    /// Significand `amount`.
+    pub amount: i64,
+    /// Base-10 `exponent` (value = `amount * 10^exponent`).
+    pub exponent: i64,
+}
+
+/// PKI Disclosure Statement (PDS) location from ETSI EN 319 412-5 `id-etsi-qcs-QcPDS` (`0.4.0.1862.1.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QcPdsLocation {
+    /// Published PDS document URL.
+    pub url: String,
+    /// ISO 639-1 two-letter language code (e.g. `"en"`, `"de"`, `"fr"`).
+    pub language: String,
+}
+
+/// Parsed ETSI EN 319 412-5 / RFC 3739 `QCStatements` extension (`1.3.6.1.5.5.7.1.3`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QcStatements {
+    /// `id-etsi-qcs-QcCompliance` (`0.4.0.1862.1.1`): certificate claims to be an EU Qualified Certificate.
+    pub qc_compliance: bool,
+    /// `id-etsi-qcs-QcLimitValue` (`0.4.0.1862.1.2`): optional relying-party monetary limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc_limit_value: Option<QcLimitValue>,
+    /// `id-etsi-qcs-QcRetentionPeriod` (`0.4.0.1862.1.3`): retention period in years after expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc_retention_period: Option<u64>,
+    /// `id-etsi-qcs-QcSSCD` / `QcQSCD` (`0.4.0.1862.1.4`): private key claimed to reside in a QSCD.
+    pub qc_sscd: bool,
+    /// `id-etsi-qcs-QcPDS` (`0.4.0.1862.1.5`): PKI Disclosure Statement URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qc_pds_locations: Vec<QcPdsLocation>,
+    /// `id-etsi-qcs-QcType` (`0.4.0.1862.1.6`): declared certificate purpose(s) (`esign`, `eseal`, `web`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qc_types: Vec<QcType>,
+    /// `id-etsi-qcs-QcCClegislation` (`0.4.0.1862.1.7`): ISO 3166-1 alpha-2 country codes of applicable legislation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qc_cc_legislation: Vec<String>,
+    /// All raw `statementId` OIDs found in the `QCStatements` sequence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_statement_oids: Vec<String>,
+}
+
+/// Authority Information Access (AIA) and CRL Distribution Points (CDP) URLs extracted from an X.509 certificate.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityAccessInfo {
+    /// OCSP responder URIs from AIA (`1.3.6.1.5.5.7.48.1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocsp_urls: Vec<String>,
+    /// Issuing CA certificate URIs from AIA (`1.3.6.1.5.5.7.48.2`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ca_issuers_urls: Vec<String>,
+    /// CRL distribution point URIs from CDP (`2.5.29.31`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crl_distribution_points: Vec<String>,
+}
+
+impl AuthorityAccessInfo {
+    /// Return true when no AIA or CDP URIs were extracted.
+    pub fn is_empty(&self) -> bool {
+        self.ocsp_urls.is_empty()
+            && self.ca_issuers_urls.is_empty()
+            && self.crl_distribution_points.is_empty()
+    }
+}
+
+/// Structured ETSI EN 319 412-1 semantic identifier parsed from `organizationIdentifier` (`2.5.4.97`)
+/// or `serialNumber` (`2.5.4.5`), such as `NTRJP-8000012010038`, `VATDE-123456789`, or `PNOSE-198001011234`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SemanticIdentifier {
+    /// Source X.509 DN attribute (`"organizationIdentifier"` or `"serialNumber"`).
+    pub attribute: String,
+    /// Three-letter ETSI semantic prefix (e.g. `"NTR"`, `"VAT"`, `"PSD"`, `"LEI"`, `"PAS"`, `"IDC"`, `"PNO"`, `"TIN"`).
+    pub prefix: String,
+    /// Two-letter ISO 3166-1 alpha-2 country code (or `"XG"` for global LEI).
+    pub country_code: String,
+    /// Identifier value after `<prefix><country>-`.
+    pub value: String,
+    /// Original raw attribute string.
+    pub raw: String,
+}
+
+/// Parse an ETSI EN 319 412-1 semantic identifier string (e.g. `"NTRJP-8000012010038"` or `"VATDE-123456789"`).
+pub fn parse_semantic_identifier(attribute: &str, raw: &str) -> Option<SemanticIdentifier> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.get(5) != Some(&b'-') {
+        return None;
+    }
+    let prefix = trimmed.get(0..3)?;
+    let country_code = trimmed.get(3..5)?;
+    let value = trimmed.get(6..)?;
+    if value.is_empty()
+        || !prefix.bytes().all(|b| b.is_ascii_uppercase())
+        || !country_code.bytes().all(|b| b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let known = matches!(
+        prefix,
+        "NTR" | "VAT" | "PSD" | "LEI" | "PAS" | "IDC" | "PNO" | "TIN" | "EID" | "GOV"
+    );
+    if !known {
+        return None;
+    }
+    Some(SemanticIdentifier {
+        attribute: attribute.to_owned(),
+        prefix: prefix.to_owned(),
+        country_code: country_code.to_owned(),
+        value: value.to_owned(),
+        raw: trimmed.to_owned(),
+    })
+}
+
+/// Extract ETSI EN 319 412-1 semantic identifiers from a DER-encoded X.509 certificate's Subject DN.
+pub fn extract_subject_semantic_identifiers_from_der(der: &[u8]) -> Vec<SemanticIdentifier> {
+    let Some(mut tbs) = extract_tbs_body(der) else {
+        return Vec::new();
+    };
+    // Skip [0] version, serial, sig, issuer, validity
+    if let Some((0xA0, _, rest)) = read_tlv(tbs) {
+        tbs = rest;
+    }
+    for _ in 0..4 {
+        let Some((_, _, rest)) = read_tlv(tbs) else {
+            return Vec::new();
+        };
+        tbs = rest;
+    }
+    let Some((0x30, mut subj_body, _)) = read_tlv(tbs) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    while !subj_body.is_empty() {
+        let Some((0x31, mut set_body, next_set)) = read_tlv(subj_body) else {
+            break;
+        };
+        subj_body = next_set;
+        while !set_body.is_empty() {
+            let Some((0x30, seq_body, next_attr)) = read_tlv(set_body) else {
+                break;
+            };
+            set_body = next_attr;
+            let Some((0x06, oid_val, after_oid)) = read_tlv(seq_body) else {
+                continue;
+            };
+            let Some((val_tag, val_bytes, _)) = read_tlv(after_oid) else {
+                continue;
+            };
+            let Some(oid) = decode_oid(oid_val) else {
+                continue;
+            };
+            let attr = match oid.as_str() {
+                "2.5.4.97" => "organizationIdentifier",
+                "2.5.4.5" => "serialNumber",
+                _ => continue,
+            };
+            if let Some(value) = decode_asn1_string(val_tag, val_bytes)
+                && let Some(id) = parse_semantic_identifier(attr, &value)
+            {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Parse ETSI EN 319 412-5 `QCStatements` (`1.3.6.1.5.5.7.1.3`) from raw X.509 DER bytes.
+///
+/// Returns `None` if the certificate is malformed or does not contain a `QCStatements` extension.
+pub fn parse_qc_statements_from_der(der: &[u8]) -> Option<QcStatements> {
+    let ext_value = find_x509_extension_value(der, "1.3.6.1.5.5.7.1.3")?;
+    let (0x30, mut seq, _) = read_tlv(ext_value)? else {
+        return None;
+    };
+    let mut qc = QcStatements::default();
+    while !seq.is_empty() {
+        let (0x30, stmt_body, rest) = read_tlv(seq)? else {
+            return None;
+        };
+        seq = rest;
+        let (0x06, oid_bytes, info_rest) = read_tlv(stmt_body)? else {
+            return None;
+        };
+        let oid = decode_oid(oid_bytes)?;
+        qc.raw_statement_oids.push(oid.clone());
+        match oid.as_str() {
+            "0.4.0.1862.1.1" => qc.qc_compliance = true,
+            "0.4.0.1862.1.2" => {
+                if let Some((0x30, mv_body, _)) = read_tlv(info_rest)
+                    && let Some(limit) = parse_monetary_value(mv_body)
+                {
+                    qc.qc_limit_value = Some(limit);
+                }
+            }
+            "0.4.0.1862.1.3" => {
+                if let Some((0x02, int_bytes, _)) = read_tlv(info_rest)
+                    && let Some(years) =
+                        decode_der_i64(int_bytes).and_then(|v| u64::try_from(v).ok())
+                {
+                    qc.qc_retention_period = Some(years);
+                }
+            }
+            "0.4.0.1862.1.4" => qc.qc_sscd = true,
+            "0.4.0.1862.1.5" => {
+                if let Some((0x30, mut pds_seq, _)) = read_tlv(info_rest) {
+                    while !pds_seq.is_empty() {
+                        let Some((0x30, loc_body, next)) = read_tlv(pds_seq) else {
+                            break;
+                        };
+                        pds_seq = next;
+                        if let Some((url_tag, url_bytes, after_url)) = read_tlv(loc_body)
+                            && let Some((lang_tag, lang_bytes, _)) = read_tlv(after_url)
+                            && let Some(url) = decode_asn1_string(url_tag, url_bytes)
+                            && let Some(language) = decode_asn1_string(lang_tag, lang_bytes)
+                        {
+                            qc.qc_pds_locations.push(QcPdsLocation { url, language });
+                        }
+                    }
+                }
+            }
+            "0.4.0.1862.1.6" => {
+                if let Some((0x30, mut type_seq, _)) = read_tlv(info_rest) {
+                    while !type_seq.is_empty() {
+                        let Some((0x06, t_oid_bytes, next)) = read_tlv(type_seq) else {
+                            break;
+                        };
+                        type_seq = next;
+                        if let Some(t_oid) = decode_oid(t_oid_bytes) {
+                            let kind = match t_oid.as_str() {
+                                "0.4.0.1862.1.6.1" => QcType::ESign,
+                                "0.4.0.1862.1.6.2" => QcType::ESeal,
+                                "0.4.0.1862.1.6.3" => QcType::Web,
+                                _ => QcType::Other(t_oid),
+                            };
+                            if !qc.qc_types.contains(&kind) {
+                                qc.qc_types.push(kind);
+                            }
+                        }
+                    }
+                }
+            }
+            "0.4.0.1862.1.7" => {
+                if let Some((0x30, mut cc_seq, _)) = read_tlv(info_rest) {
+                    while !cc_seq.is_empty() {
+                        let Some((tag, cc_bytes, next)) = read_tlv(cc_seq) else {
+                            break;
+                        };
+                        cc_seq = next;
+                        if let Some(cc) = decode_asn1_string(tag, cc_bytes)
+                            && !qc.qc_cc_legislation.contains(&cc)
+                        {
+                            qc.qc_cc_legislation.push(cc);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(qc)
+}
+
+/// Parse Authority Information Access (AIA: OCSP & CA Issuers) and CRL Distribution Points (CDP)
+/// URIs from raw X.509 DER bytes.
+pub fn parse_authority_access_from_der(der: &[u8]) -> Option<AuthorityAccessInfo> {
+    if der.is_empty() || der.len() > MAX_CERT_DER_BYTES {
+        return None;
+    }
+    let mut info = AuthorityAccessInfo::default();
+
+    // AIA: 1.3.6.1.5.5.7.1.1
+    if let Some(aia_val) = find_x509_extension_value(der, "1.3.6.1.5.5.7.1.1")
+        && let Some((0x30, mut seq, _)) = read_tlv(aia_val)
+    {
+        while !seq.is_empty() {
+            let Some((0x30, desc_body, rest)) = read_tlv(seq) else {
+                break;
+            };
+            seq = rest;
+            let Some((0x06, method_bytes, after_method)) = read_tlv(desc_body) else {
+                continue;
+            };
+            let Some((loc_tag, loc_bytes, _)) = read_tlv(after_method) else {
+                continue;
+            };
+            if loc_tag != 0x86 {
+                continue;
+            }
+            let Some(method_oid) = decode_oid(method_bytes) else {
+                continue;
+            };
+            let Ok(uri) = std::str::from_utf8(loc_bytes) else {
+                continue;
+            };
+            let uri = uri.trim().to_owned();
+            if uri.is_empty() {
+                continue;
+            }
+            match method_oid.as_str() {
+                "1.3.6.1.5.5.7.48.1" if !info.ocsp_urls.contains(&uri) => {
+                    info.ocsp_urls.push(uri);
+                }
+                "1.3.6.1.5.5.7.48.2" if !info.ca_issuers_urls.contains(&uri) => {
+                    info.ca_issuers_urls.push(uri);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // CDP: 2.5.29.31
+    if let Some(cdp_val) = find_x509_extension_value(der, "2.5.29.31")
+        && let Some((0x30, mut dp_seq, _)) = read_tlv(cdp_val)
+    {
+        while !dp_seq.is_empty() {
+            let Some((0x30, dp_body, rest)) = read_tlv(dp_seq) else {
+                break;
+            };
+            dp_seq = rest;
+            if let Some((0xA0, dpn_body, _)) = read_tlv(dp_body)
+                && let Some((0xA0, mut general_names, _)) = read_tlv(dpn_body)
+            {
+                while !general_names.is_empty() {
+                    let Some((gn_tag, gn_bytes, next_gn)) = read_tlv(general_names) else {
+                        break;
+                    };
+                    general_names = next_gn;
+                    if gn_tag == 0x86
+                        && let Ok(uri) = std::str::from_utf8(gn_bytes)
+                    {
+                        let uri = uri.trim().to_owned();
+                        if !uri.is_empty() && !info.crl_distribution_points.contains(&uri) {
+                            info.crl_distribution_points.push(uri);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if info.is_empty() { None } else { Some(info) }
+}
+
+fn parse_monetary_value(body: &[u8]) -> Option<QcLimitValue> {
+    let (cur_tag, cur_bytes, rest) = read_tlv(body)?;
+    let currency = match cur_tag {
+        0x02 => decode_der_i64(cur_bytes)?.to_string(),
+        0x13 | 0x0C | 0x16 => decode_asn1_string(cur_tag, cur_bytes)?,
+        _ => return None,
+    };
+    let (0x02, amt_bytes, rest) = read_tlv(rest)? else {
+        return None;
+    };
+    let (0x02, exp_bytes, _) = read_tlv(rest)? else {
+        return None;
+    };
+    Some(QcLimitValue {
+        currency,
+        amount: decode_der_i64(amt_bytes)?,
+        exponent: decode_der_i64(exp_bytes)?,
+    })
+}
+
+fn decode_der_i64(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return None;
+    }
+    let mut val: i64 = if (bytes[0] & 0x80) != 0 { -1 } else { 0 };
+    for &b in bytes {
+        val = (val << 8) | i64::from(b);
+    }
+    Some(val)
+}
+
+fn extract_tbs_body(der: &[u8]) -> Option<&[u8]> {
+    if der.is_empty() || der.len() > MAX_CERT_DER_BYTES {
+        return None;
+    }
+    let (0x30, cert_val, _) = read_tlv(der)? else {
+        return None;
+    };
+    let (0x30, tbs, _) = read_tlv(cert_val)? else {
+        return None;
+    };
+    Some(tbs)
+}
+
+fn find_x509_extension_value<'a>(der: &'a [u8], target_oid: &str) -> Option<&'a [u8]> {
+    let mut tbs = extract_tbs_body(der)?;
+    // Optional [0] version
+    if let Some((0xA0, _, rest)) = read_tlv(tbs) {
+        tbs = rest;
+    }
+    // serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo (6 mandatory fields)
+    for _ in 0..6 {
+        let (_, _, rest) = read_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Optional [1] issuerUniqueID, [2] subjectUniqueID, [3] extensions
+    while !tbs.is_empty() {
+        let (tag, body, rest) = read_tlv(tbs)?;
+        tbs = rest;
+        if tag == 0xA3 {
+            let (0x30, mut exts_seq, _) = read_tlv(body)? else {
+                return None;
+            };
+            while !exts_seq.is_empty() {
+                let (0x30, ext_body, next_ext) = read_tlv(exts_seq)? else {
+                    return None;
+                };
+                exts_seq = next_ext;
+                let (0x06, oid_bytes, after_oid) = read_tlv(ext_body)? else {
+                    return None;
+                };
+                let (next_tag, next_val, after_next) = read_tlv(after_oid)?;
+                let value_bytes = if next_tag == 0x01 {
+                    let (0x04, octets, _) = read_tlv(after_next)? else {
+                        return None;
+                    };
+                    octets
+                } else if next_tag == 0x04 {
+                    next_val
+                } else {
+                    return None;
+                };
+                if decode_oid(oid_bytes).as_deref() == Some(target_oid) {
+                    return Some(value_bytes);
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_etsi_semantic_identifiers() {
+        let ntr = parse_semantic_identifier("organizationIdentifier", "NTRJP-8000012010038")
+            .expect("NTRJP");
+        assert_eq!(ntr.prefix, "NTR");
+        assert_eq!(ntr.country_code, "JP");
+        assert_eq!(ntr.value, "8000012010038");
+
+        let vat =
+            parse_semantic_identifier("organizationIdentifier", "VATDE-123456789").expect("VATDE");
+        assert_eq!(vat.prefix, "VAT");
+        assert_eq!(vat.country_code, "DE");
+        assert_eq!(vat.value, "123456789");
+
+        assert!(parse_semantic_identifier("organizationIdentifier", "plain-org").is_none());
+    }
+}
