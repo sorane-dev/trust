@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{error::TrustError, pki, trust_anchors};
+use crate::{error::TrustError, pki, trust_anchors, trust_list::TrustListPool};
 
 /// Result of one check against the supplied document bytes.
 #[non_exhaustive]
@@ -68,7 +68,7 @@ pub struct VerifyOptions {
     pub include_moj_crca_preset: bool,
     /// Include the bundled JPKI My Number Card signing CA preset (`jp-jpki-sign`).
     pub include_jpki_preset: bool,
-    /// Additional explicitly trusted CA root certificates (DER bytes).
+    /// Additional explicitly trusted CA root (or direct service) certificates (DER bytes).
     pub trust_anchors: Vec<Vec<u8>>,
     /// Additional untrusted intermediate CA certificates (DER bytes).
     pub intermediates: Vec<Vec<u8>>,
@@ -78,6 +78,12 @@ pub struct VerifyOptions {
     pub ocsp_responses: Vec<Vec<u8>>,
     /// Require complete revocation evidence for the validated certificate path.
     pub require_revocation: bool,
+    /// Allow non-CA end-entity certificates as direct trust anchors (e.g. EU TL direct entries).
+    pub allow_end_entity_trust_anchors: bool,
+    /// Extended Key Usage validation policy for document-signing certificates.
+    pub eku_policy: pki::SigningEkuPolicy,
+    /// Optional maximum age (in seconds) of revocation evidence relative to evaluation time.
+    pub revocation_freshness_max_age_seconds: Option<u64>,
     /// Optional separate timestamp authority trust validation configuration.
     pub tsa: Option<pki::CertificateValidationOptions>,
 }
@@ -106,6 +112,44 @@ impl VerifyOptions {
             include_jpki_preset: true,
             ..Self::default()
         }
+    }
+
+    /// Build eIDAS-configured [`VerifyOptions`] seeded with active CA and TSA anchors from a
+    /// verified [`TrustListPool`] at `verification_time_unix_seconds`.
+    pub fn from_trust_list_pool(pool: &TrustListPool, verification_time_unix_seconds: u64) -> Self {
+        Self::default().with_trust_list_pool(pool, verification_time_unix_seconds)
+    }
+
+    /// Seed active CA and TSA trust anchors from a verified [`TrustListPool`] and apply
+    /// eIDAS defaults (`EidasQualified` EKU, direct end-entity anchors, 24h revocation freshness).
+    pub fn with_trust_list_pool(
+        mut self,
+        pool: &TrustListPool,
+        verification_time_unix_seconds: u64,
+    ) -> Self {
+        self.verification_time_unix_seconds = Some(verification_time_unix_seconds);
+        for der in pool.active_ca_ders_at(verification_time_unix_seconds) {
+            if !self.trust_anchors.iter().any(|existing| existing == &der) {
+                self.trust_anchors.push(der);
+            }
+        }
+        let tsa_anchors = pool.active_tsa_ders_at(verification_time_unix_seconds);
+        if !tsa_anchors.is_empty() {
+            let mut tsa_opts =
+                pki::CertificateValidationOptions::new(verification_time_unix_seconds, tsa_anchors);
+            tsa_opts.allow_end_entity_trust_anchors = true;
+            self.tsa = Some(tsa_opts);
+        }
+        self.with_eidas_defaults()
+    }
+
+    /// Apply eIDAS / CIR (EU) 2025/1945 validation defaults (direct end-entity anchors enabled,
+    /// [`pki::SigningEkuPolicy::EidasQualified`], and 24-hour signing-certificate revocation freshness).
+    pub fn with_eidas_defaults(mut self) -> Self {
+        self.allow_end_entity_trust_anchors = true;
+        self.eku_policy = pki::SigningEkuPolicy::EidasQualified;
+        self.revocation_freshness_max_age_seconds = Some(86_400);
+        self
     }
 
     /// Set the certificate-path evaluation timestamp in UTC Unix seconds.
@@ -162,6 +206,24 @@ impl VerifyOptions {
         self
     }
 
+    /// Toggle direct non-CA end-entity trust anchors on the signer validator.
+    pub fn with_allow_end_entity_trust_anchors(mut self, allow: bool) -> Self {
+        self.allow_end_entity_trust_anchors = allow;
+        self
+    }
+
+    /// Configure the document-signing EKU validation policy.
+    pub fn with_eku_policy(mut self, policy: pki::SigningEkuPolicy) -> Self {
+        self.eku_policy = policy;
+        self
+    }
+
+    /// Configure maximum revocation evidence age in seconds relative to evaluation time.
+    pub fn with_revocation_freshness_max_age(mut self, max_age_seconds: Option<u64>) -> Self {
+        self.revocation_freshness_max_age_seconds = max_age_seconds;
+        self
+    }
+
     /// Set separate timestamp authority validation options.
     pub fn with_tsa(mut self, tsa: pki::CertificateValidationOptions) -> Self {
         self.tsa = Some(tsa);
@@ -214,6 +276,9 @@ impl VerifyOptions {
             opts.crls = self.crls.clone();
             opts.ocsp_responses = self.ocsp_responses.clone();
             opts.require_revocation = self.require_revocation;
+            opts.allow_end_entity_trust_anchors = self.allow_end_entity_trust_anchors;
+            opts.eku_policy = self.eku_policy;
+            opts.revocation_freshness_max_age_seconds = self.revocation_freshness_max_age_seconds;
             Some(pki::CertificateValidator::new(&opts)?)
         } else {
             None

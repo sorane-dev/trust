@@ -1608,6 +1608,92 @@ impl TrustListPool {
         opts
     }
 
+    /// Look up all active `(VerifiedTrustList, TrustServiceRecord)` entries whose effective
+    /// category at `unix_seconds` matches `category`.
+    pub fn find_services_by_category_at(
+        &self,
+        category: &TrustServiceCategory,
+        unix_seconds: u64,
+    ) -> Vec<(&VerifiedTrustList, &TrustServiceRecord)> {
+        let mut out = Vec::new();
+        for list in &self.lists {
+            for svc in &list.snapshot().services {
+                if let Some(eff) = svc.status_at(unix_seconds)
+                    && eff.state.is_active()
+                    && eff.category == category
+                {
+                    out.push((list, svc));
+                }
+            }
+        }
+        out
+    }
+
+    /// Look up all `(VerifiedTrustList, TrustServiceRecord)` entries carrying a matching
+    /// `X509SKI` digital identity (case-insensitive, ignoring `:` separators and whitespace).
+    pub fn find_services_by_ski(
+        &self,
+        ski_hex: &str,
+    ) -> Vec<(&VerifiedTrustList, &TrustServiceRecord)> {
+        let needle = normalize_hex_key(ski_hex);
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for list in &self.lists {
+            for svc in &list.snapshot().services {
+                let matched = svc.digital_identities.iter().any(|id| match id {
+                    ServiceDigitalIdentity::X509Ski { ski_hex } => {
+                        normalize_hex_key(ski_hex) == needle
+                    }
+                    _ => false,
+                });
+                if matched {
+                    out.push((list, svc));
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve JWK public keys from active ETSI TS 119 602 LoTE trust services at `unix_seconds`
+    /// matching `kid` (and optional `category_filter`).
+    pub fn find_jwks_by_kid(
+        &self,
+        kid: &str,
+        category_filter: Option<&TrustServiceCategory>,
+        unix_seconds: u64,
+    ) -> Vec<(&VerifiedTrustList, &TrustServiceRecord, &serde_json::Value)> {
+        let needle = kid.trim();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for list in &self.lists {
+            for svc in &list.snapshot().services {
+                let Some(eff) = svc.status_at(unix_seconds) else {
+                    continue;
+                };
+                if !eff.state.is_active() {
+                    continue;
+                }
+                if let Some(expected_cat) = category_filter
+                    && eff.category != expected_cat
+                {
+                    continue;
+                }
+                for id in &svc.digital_identities {
+                    if let ServiceDigitalIdentity::Jwk { jwk } = id
+                        && jwk.get("kid").and_then(serde_json::Value::as_str) == Some(needle)
+                    {
+                        out.push((list, svc, jwk));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn index_list_certs(&mut self, list_idx: usize) {
         if let Some(list) = self.lists.get(list_idx) {
             for (svc_idx, svc) in list.snapshot().services.iter().enumerate() {
@@ -1628,6 +1714,70 @@ impl TrustListPool {
             self.index_list_certs(idx);
         }
     }
+}
+
+/// Governance-aligned SHA-256 pinning manifest entry for externally supplied DER certificates
+/// (for example, Official Journal of the European Union LOTL signer certificates or
+/// government-accredited CA/TSA certificates).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinningEntry {
+    /// Stable caller-defined identifier (e.g. `"eu-oj-lotl-2024-signer-1"`).
+    pub id: String,
+    /// Human-readable label for audit logs.
+    pub label: String,
+    /// Expected SHA-256 digest of the DER certificate in hex (colons/whitespace ignored).
+    pub sha256: String,
+    /// Optional official publication URL (e.g. EUR-Lex Official Journal notice).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
+/// Verify caller-supplied DER certificates against their pinned SHA-256 manifest entries
+/// before using them as LOTL signer anchors or PKI trust anchors.
+///
+/// Rejects empty inputs, oversized certificates (`> MAX_CERT_DER_BYTES`), malformed expected
+/// digests, or any SHA-256 mismatch.
+pub fn verify_pinned_der_entries(
+    entries: &[(&PinningEntry, &[u8])],
+) -> Result<Vec<Vec<u8>>, TrustError> {
+    if entries.is_empty() {
+        return Err(TrustError::CertificateValidation(
+            "at least one pinned certificate entry is required".into(),
+        ));
+    }
+    let mut verified = Vec::with_capacity(entries.len());
+    for (pin, der) in entries {
+        if der.is_empty() || der.len() > crate::x509::MAX_CERT_DER_BYTES {
+            return Err(TrustError::SizeLimit(format!(
+                "pinned certificate '{}' DER size {} is out of bounds",
+                pin.id,
+                der.len()
+            )));
+        }
+        let expected = normalize_hex_key(&pin.sha256);
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TrustError::CertificateValidation(format!(
+                "pinned certificate '{}' has invalid SHA-256 digest '{}'",
+                pin.id, pin.sha256
+            )));
+        }
+        let actual = sha256_hex(der);
+        if actual != expected {
+            return Err(TrustError::CertificateValidation(format!(
+                "SHA-256 pin mismatch for '{}' ({}): expected {expected}, got {actual}",
+                pin.id, pin.label
+            )));
+        }
+        verified.push(der.to_vec());
+    }
+    Ok(verified)
+}
+
+fn normalize_hex_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != ':')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 #[cfg(test)]

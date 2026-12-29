@@ -14,7 +14,13 @@ use crate::{
 };
 
 #[cfg(feature = "verification")]
-use crate::hash::sha256_hex;
+use crate::{
+    eidas::{CryptoPolicy, EidasValidationReport, evaluate_eidas_signature},
+    hash::sha256_hex,
+    pki::{CertificatePathReport, CertificateValidator},
+    trust_list::TrustListPool,
+    validation::SignatureCheck,
+};
 
 /// Maximum accepted Compact JAdES input size (32 MiB).
 pub const MAX_JADES_BYTES: usize = 32 * 1024 * 1024;
@@ -82,6 +88,19 @@ pub struct JadesVerificationResult {
     pub signer_cert_der: Vec<u8>,
     /// Lowercase hex SHA-256 digest of `signer_cert_der`.
     pub signer_cert_sha256: String,
+}
+
+/// Result of verifying a Compact JAdES signature with full X.509 `x5c` PKI path
+/// validation and optional eIDAS qualification evaluation.
+#[cfg(feature = "verification")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JadesPathVerificationResult {
+    /// Cryptographically verified JAdES header, payload, and leaf certificate.
+    pub verified: JadesVerificationResult,
+    /// X.509 certificate path validation report for `x5c[0]` (with `x5c[1..]` as intermediates).
+    pub certificate_path: CertificatePathReport,
+    /// Optional eIDAS qualification report when a [`TrustListPool`] was supplied.
+    pub eidas: Option<EidasValidationReport>,
 }
 
 /// Strict RFC 4648 §5 Base64url encoder (without `=` padding).
@@ -245,16 +264,6 @@ pub fn verify_compact_jades(
     compact: &str,
     authorized_signer_ders: &[Vec<u8>],
 ) -> Result<JadesVerificationResult, TrustError> {
-    use certval::{PkiEnvironment, util::verify_signature_message_rust_crypto};
-    use x509_cert::{
-        Certificate,
-        der::{
-            Any, Decode,
-            asn1::{BitString, ObjectIdentifier},
-        },
-        spki::AlgorithmIdentifierOwned,
-    };
-
     if authorized_signer_ders.is_empty() {
         return Err(TrustError::CertificateValidation(
             "at least one authorized signer certificate is required to verify Compact JAdES".into(),
@@ -287,6 +296,74 @@ pub fn verify_compact_jades(
         return Err(TrustError::CertificateValidation(
             "JAdES header lacks x5c/x5t#S256 to select among multiple authorized signers".into(),
         ));
+    };
+
+    verify_parsed_jades_with_cert(parsed, signer_cert_der)
+}
+
+/// Cryptographically verify a Compact JAdES Baseline B token using its embedded `x5c`
+/// certificate chain and validate `x5c[0]` (with `x5c[1..]` as untrusted intermediates)
+/// against an explicit [`CertificateValidator`].
+///
+/// When `trust_pool` is supplied, also computes an eIDAS [`EidasValidationReport`] for the
+/// validated signer certificate and chain.
+#[cfg(feature = "verification")]
+pub fn verify_compact_jades_with_validator(
+    compact: &str,
+    validator: &CertificateValidator,
+    trust_pool: Option<&TrustListPool>,
+    crypto_policy: Option<&CryptoPolicy>,
+) -> Result<JadesPathVerificationResult, TrustError> {
+    let parsed = parse_compact_jades(compact)?;
+    let Some((leaf, intermediates)) = parsed.x5c_ders.split_first() else {
+        return Err(TrustError::CertificateValidation(
+            "Compact JAdES x5c certificate chain is required for PKI path validation".into(),
+        ));
+    };
+    let leaf_der = leaf.clone();
+    let intermediate_ders = intermediates.to_vec();
+
+    let verified = verify_parsed_jades_with_cert(parsed, leaf_der)?;
+    let certificate_path = validator.validate_signer(&verified.signer_cert_der, &intermediate_ders);
+    if !certificate_path.meets_trust_requirements() {
+        let reason = certificate_path
+            .reason
+            .clone()
+            .unwrap_or_else(|| "JAdES x5c certificate chain failed trust validation".into());
+        return Err(TrustError::CertificateValidation(reason));
+    }
+
+    let eidas = trust_pool.map(|pool| {
+        evaluate_eidas_signature(
+            &SignatureCheck::Match,
+            &certificate_path,
+            &verified.signer_cert_der,
+            None,
+            pool,
+            crypto_policy,
+        )
+    });
+
+    Ok(JadesPathVerificationResult {
+        verified,
+        certificate_path,
+        eidas,
+    })
+}
+
+#[cfg(feature = "verification")]
+fn verify_parsed_jades_with_cert(
+    parsed: ParsedCompactJades,
+    signer_cert_der: Vec<u8>,
+) -> Result<JadesVerificationResult, TrustError> {
+    use certval::{PkiEnvironment, util::verify_signature_message_rust_crypto};
+    use x509_cert::{
+        Certificate,
+        der::{
+            Any, Decode,
+            asn1::{BitString, ObjectIdentifier},
+        },
+        spki::AlgorithmIdentifierOwned,
     };
 
     let cert = Certificate::from_der(&signer_cert_der).map_err(|err| {
