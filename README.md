@@ -7,6 +7,7 @@ Clean-room, `#![forbid(unsafe_code)]`, Sans-IO Rust foundation for:
 - **CMS `SignedData` verification & Sans-IO detached CMS signing** (`CmsSigner`, `PreparedCmsSignature`, `sign_detached_cms`, `prepare_detached_cms`, ESS `signing-certificate-v2`, RFC 6211 `CMSAlgorithmProtection`)
 - **RFC 3161 timestamp request building & token verification** (`build_timestamp_req_der` with SHA-2 & SHA-3, `verify_timestamp_token`)
 - **Zero-upload LTV evidence bundles** (`LtvEvidenceBundle`, `LtvUpgradeRequest`)
+- **Format-agnostic Trust List model** (`TrustListSnapshot`, `TrustServiceRecord`, `TrustServiceCategory`, `TrustServiceState` — shared target for ETSI TS 119 612 XML via `sorane-xml` and ETSI TS 119 602 JSON LoTE without adding XML dependencies)
 - **Bundled Japanese public-document CA trust anchors** (`jp-trust-anchors`: GPKI / LGPKI / MOJ CRCA / JPKI)
 
 Shared across [`sorane-pdf`](https://github.com/sorane-dev/pdf) (PAdES) and [`sorane-xml`](https://github.com/sorane-dev/xml) (XMLDSig / XAdES), with zero dependency on XML or PDF parsers and full `wasm32-unknown-unknown` compatibility.

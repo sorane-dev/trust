@@ -21,6 +21,7 @@ pub mod pki;
 #[cfg(feature = "verification")]
 pub mod timestamp;
 pub mod trust_anchors;
+pub mod trust_list;
 #[cfg(feature = "verification")]
 pub mod validation;
 pub mod x509;
@@ -41,6 +42,10 @@ pub use trust_anchors::{
     PublicTrustAnchor, PublicTrustPreset, all_trust_presets, jp_public_document_anchor_ders,
     jp_public_document_anchors, jp_public_document_intermediate_ders,
     jp_public_document_intermediates, jpki_signing_anchors, moj_commercial_registration_anchors,
+};
+pub use trust_list::{
+    TrustListPointer, TrustListSnapshot, TrustServiceCategory, TrustServiceRecord,
+    TrustServiceState,
 };
 #[cfg(feature = "verification")]
 pub use validation::{SignatureCheck, SignatureValidation, SignerTrust, VerifyOptions};
