@@ -9,10 +9,13 @@ use std::{fs, path::Path};
 use sorane_trust::parse_x509_der;
 use sorane_trust::{
     AuthorityAccessInfo, CertificateQualificationReport, CryptoPolicy, EidasValidationReport,
-    JadesProtectedHeader, LtvEvidenceBundle, LtvUpgradeRequest, QcStatements, SemanticIdentifier,
-    TrustError, TrustListPool, TrustListSnapshot, VerifiedTrustList, X509CertSummary,
-    build_ltv_upgrade_request_bytes, build_sha256_timestamp_req_der, sha256_bytes, sha256_hex,
+    EudiCertProfileReport, EudiCertRole, JadesProtectedHeader, LtvEvidenceBundle,
+    LtvUpgradeRequest, PinningEntry, QcStatements, SemanticIdentifier, TrustError, TrustListPool,
+    TrustListSnapshot, VerifiedTrustList, X509CertSummary, build_ltv_upgrade_request_bytes,
+    build_sha256_timestamp_req_der, sha256_bytes, sha256_hex,
 };
+#[cfg(feature = "verification")]
+use sorane_trust::{CadesLevel, CadesVerificationReport, JadesPathVerificationResult};
 
 fn assert_send_sync<T: Send + Sync>() {}
 
@@ -28,10 +31,19 @@ fn core_trust_types_are_send_and_sync() {
     assert_send_sync::<TrustListSnapshot>();
     assert_send_sync::<VerifiedTrustList>();
     assert_send_sync::<TrustListPool>();
+    assert_send_sync::<PinningEntry>();
     assert_send_sync::<CertificateQualificationReport>();
     assert_send_sync::<EidasValidationReport>();
     assert_send_sync::<CryptoPolicy>();
     assert_send_sync::<JadesProtectedHeader>();
+    assert_send_sync::<EudiCertRole>();
+    assert_send_sync::<EudiCertProfileReport>();
+    #[cfg(feature = "verification")]
+    {
+        assert_send_sync::<CadesLevel>();
+        assert_send_sync::<CadesVerificationReport>();
+        assert_send_sync::<JadesPathVerificationResult>();
+    }
 }
 
 #[cfg(feature = "jp-trust-anchors")]

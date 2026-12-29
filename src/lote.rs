@@ -20,7 +20,8 @@ use crate::{
 
 #[cfg(feature = "verification")]
 use crate::{
-    jades::verify_compact_jades,
+    jades::{verify_compact_jades, verify_compact_jades_with_validator},
+    pki::{CertificatePathReport, CertificateValidator},
     trust_list::{TrustListVerificationMeta, VerifiedTrustList},
 };
 
@@ -145,6 +146,28 @@ pub fn verify_and_parse_jades_lote(
         source_url,
     };
     VerifiedTrustList::from_verified_signature(snapshot, meta)
+}
+
+/// Verify a Compact JAdES-signed ETSI TS 119 602 JSON LoTE using full `x5c` X.509 PKI
+/// path validation via [`CertificateValidator`], parse its payload, enforce `NextUpdate`
+/// freshness against `validator.verification_time()`, and return both the
+/// [`VerifiedTrustList`] and [`CertificatePathReport`].
+#[cfg(feature = "verification")]
+pub fn verify_and_parse_jades_lote_with_validator(
+    compact_jades: &str,
+    validator: &CertificateValidator,
+    source_url: Option<String>,
+) -> Result<(VerifiedTrustList, CertificatePathReport), TrustError> {
+    let res = verify_compact_jades_with_validator(compact_jades, validator, None, None)?;
+    let snapshot = parse_lote_json(&res.verified.payload)?;
+    let meta = TrustListVerificationMeta {
+        signature_format: format!("jades-compact-{}", res.verified.header.alg),
+        signer_cert_sha256: Some(res.verified.signer_cert_sha256),
+        verified_at_unix: validator.verification_time(),
+        source_url,
+    };
+    let verified_list = VerifiedTrustList::from_verified_signature(snapshot, meta)?;
+    Ok((verified_list, res.certificate_path))
 }
 
 fn parse_lote_pointer(val: &Value) -> Option<TrustListPointer> {
