@@ -5,6 +5,21 @@ All notable changes to `sorane-trust` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-29
+
+### Added
+
+- **Sans-IO CAdES Baseline B-LT / B-LTA builder & post-signing upgrader (`cms_sign`, PR #7)**
+  - Added `SignatureAlgorithm::RsaPssSha256` / `RsaPssSha384` / `RsaPssSha512` and `policy_identifier()`.
+  - Added CAdES signed attributes `content_mime_type` (`0.4.0.1733.2.1`) and `signature_policy` (`CadesSignaturePolicy`, `1.2.840.113549.1.9.16.2.15`) to `CmsSignOptions`.
+  - Added `CadesLtvAttachments`, `PreparedCmsSignature::finalize_cades`, `PreparedCmsSignature::build_signature_timestamp_req`, `upgrade_cms_to_cades_lt_lta` (in-place Sans-IO B-B → B-T / B-LT / B-LTA upgrade embedding `SignedData.certificates`, `SignedData.crls` with CRLs + RFC 5652 `id-ri-ocsp-response` OCSP responses, `signature-time-stamp`, and `archive-time-stamp-v3`), and `build_cades_ats_v3_hash_index`.
+- **Sans-IO Compact JAdES Baseline B 2-phase builder (`jades`, PR #7)**
+  - Added `JadesAlgorithm`, `JadesSignOptions`, `PreparedCompactJades`, `prepare_compact_jades`, `sign_compact_jades_with`, and zero-dependency `der_ecdsa_sig_to_p1363` / `PreparedCompactJades::finalize_der_ecdsa` for external KMS/HSM ECDSA signers returning ASN.1 DER signatures.
+- **Sans-IO C2PA `COSE_Sign1` 2-phase builder (`cose`, PR #7)**
+  - Added `CoseSign1Options`, `PreparedCoseSign1`, `prepare_cose_sign1`, `sign_cose_sign1_with`, `PreparedCoseSign1::countersign_tbs`, `PreparedCoseSign1::build_sig_tst2_request`, `finalize`, and `finalize_der_ecdsa` with CBOR Tag 18, protected `x5chain` (label `33`), C2PA v2 `sigTst2`, `rVals` (`ocspVals` / `crlVals`), and optional `"pad"` reservation bytes.
+- **Signing Pre-flight Eligibility Checks (`preflight`, PR #7)**
+  - Added `SigningTargetProfile` (`DocumentSigning`, `EidasQualifiedSignature`, `EidasQualifiedSeal`, `C2paClaimSigning`, `CawgIdentitySigning`), `SigningPreflightInput`, `SigningPreflightReport`, and `check_signing_preflight` to validate validity windows, BasicConstraints, KeyUsage, EKU policy, RSA modulus bits & `CryptoPolicy` (`ETSI TS 119 312`), `QCStatements`, C2PA certificate profiles, and optional `TrustListPool` chain/qualification readiness before invoking an external signer.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
@@ -36,5 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial standalone extraction of `sorane-trust` (ADR-001): clean-room, `#![forbid(unsafe_code)]`, Sans-IO X.509 DER metadata parser, offline `certval` PKI & revocation validation, CMS `SignedData` verification & two-phase detached CMS signing, RFC 3161 timestamp request builder & verifier, zero-upload LTV evidence bundles, and bundled Japanese public-document CA trust anchors (`GPKI`, `LGPKI`, `MOJ CRCA`, `JPKI`) with full `wasm32-unknown-unknown` support.
 
+[0.2.1]: https://github.com/sorane-dev/trust/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sorane-dev/trust/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sorane-dev/trust/releases/tag/v0.1.0
