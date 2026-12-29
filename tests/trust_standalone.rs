@@ -8,14 +8,17 @@ use std::{fs, path::Path};
 #[cfg(feature = "jp-trust-anchors")]
 use sorane_trust::parse_x509_der;
 use sorane_trust::{
-    AuthorityAccessInfo, CertificateQualificationReport, CryptoPolicy, EidasValidationReport,
+    AuthorityAccessInfo, C2paAssuranceLevel, C2paCertProfileReport, C2paCertRole,
+    CertificateQualificationReport, CoseAlgorithm, CryptoPolicy, EidasValidationReport,
     EudiCertProfileReport, EudiCertRole, JadesProtectedHeader, LtvEvidenceBundle,
-    LtvUpgradeRequest, PinningEntry, QcStatements, SemanticIdentifier, TrustError, TrustListPool,
-    TrustListSnapshot, VerifiedTrustList, X509CertSummary, build_ltv_upgrade_request_bytes,
-    build_sha256_timestamp_req_der, sha256_bytes, sha256_hex,
+    LtvUpgradeRequest, ParsedCoseSign1, PinningEntry, QcStatements, SemanticIdentifier, TrustError,
+    TrustListPool, TrustListSnapshot, VerifiedTrustList, X509CertSummary,
+    build_ltv_upgrade_request_bytes, build_sha256_timestamp_req_der, sha256_bytes, sha256_hex,
 };
 #[cfg(feature = "verification")]
-use sorane_trust::{CadesLevel, CadesVerificationReport, JadesPathVerificationResult};
+use sorane_trust::{
+    CadesLevel, CadesVerificationReport, CoseSign1VerificationReport, JadesPathVerificationResult,
+};
 
 fn assert_send_sync<T: Send + Sync>() {}
 
@@ -38,10 +41,16 @@ fn core_trust_types_are_send_and_sync() {
     assert_send_sync::<JadesProtectedHeader>();
     assert_send_sync::<EudiCertRole>();
     assert_send_sync::<EudiCertProfileReport>();
+    assert_send_sync::<C2paAssuranceLevel>();
+    assert_send_sync::<C2paCertRole>();
+    assert_send_sync::<C2paCertProfileReport>();
+    assert_send_sync::<CoseAlgorithm>();
+    assert_send_sync::<ParsedCoseSign1>();
     #[cfg(feature = "verification")]
     {
         assert_send_sync::<CadesLevel>();
         assert_send_sync::<CadesVerificationReport>();
+        assert_send_sync::<CoseSign1VerificationReport>();
         assert_send_sync::<JadesPathVerificationResult>();
     }
 }

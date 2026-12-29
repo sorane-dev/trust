@@ -152,6 +152,13 @@ impl VerifyOptions {
         self
     }
 
+    /// Apply C2PA Technical Specification 2.2–2.5 defaults
+    /// ([`pki::SigningEkuPolicy::C2paClaimSigning`]).
+    pub fn with_c2pa_defaults(mut self) -> Self {
+        self.eku_policy = pki::SigningEkuPolicy::C2paClaimSigning;
+        self
+    }
+
     /// Set the certificate-path evaluation timestamp in UTC Unix seconds.
     pub fn with_verification_time(mut self, unix_seconds: u64) -> Self {
         self.verification_time_unix_seconds = Some(unix_seconds);

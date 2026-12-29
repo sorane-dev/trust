@@ -350,7 +350,7 @@ fn parse_algorithm_identifier(body: &[u8]) -> Option<String> {
     )
 }
 
-fn decode_oid(bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_oid(bytes: &[u8]) -> Option<String> {
     let &first = bytes.first()?;
     let (arc0, arc1) = if first < 40 {
         (0u64, u64::from(first))
@@ -381,7 +381,7 @@ fn decode_oid(bytes: &[u8]) -> Option<String> {
     Some(out)
 }
 
-fn decode_asn1_string(tag: u8, bytes: &[u8]) -> Option<String> {
+pub(crate) fn decode_asn1_string(tag: u8, bytes: &[u8]) -> Option<String> {
     match tag {
         // UTF8String, PrintableString, IA5String
         0x0C | 0x13 | 0x16 => std::str::from_utf8(bytes).ok().map(str::to_owned),
@@ -480,7 +480,7 @@ fn format_serial_hex(bytes: &[u8]) -> Option<String> {
 }
 
 /// Read one definite-length ASN.1 DER TLV returning `(tag, value, rest)`.
-fn read_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn read_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let &tag = data.first()?;
     let &len_byte = data.get(1)?;
     let (len, header_len) = if len_byte < 0x80 {
@@ -971,7 +971,14 @@ fn extract_tbs_body(der: &[u8]) -> Option<&[u8]> {
     Some(tbs)
 }
 
-fn find_x509_extension_value<'a>(der: &'a [u8], target_oid: &str) -> Option<&'a [u8]> {
+pub(crate) fn find_x509_extension_value<'a>(der: &'a [u8], target_oid: &str) -> Option<&'a [u8]> {
+    find_x509_extension_with_critical(der, target_oid).map(|(_, value)| value)
+}
+
+pub(crate) fn find_x509_extension_with_critical<'a>(
+    der: &'a [u8],
+    target_oid: &str,
+) -> Option<(bool, &'a [u8])> {
     let mut tbs = extract_tbs_body(der)?;
     // Optional [0] version
     if let Some((0xA0, _, rest)) = read_tlv(tbs) {
@@ -999,18 +1006,19 @@ fn find_x509_extension_value<'a>(der: &'a [u8], target_oid: &str) -> Option<&'a 
                     return None;
                 };
                 let (next_tag, next_val, after_next) = read_tlv(after_oid)?;
-                let value_bytes = if next_tag == 0x01 {
+                let (critical, value_bytes) = if next_tag == 0x01 {
+                    let is_crit = next_val.first().copied().unwrap_or(0) != 0;
                     let (0x04, octets, _) = read_tlv(after_next)? else {
                         return None;
                     };
-                    octets
+                    (is_crit, octets)
                 } else if next_tag == 0x04 {
-                    next_val
+                    (false, next_val)
                 } else {
                     return None;
                 };
                 if decode_oid(oid_bytes).as_deref() == Some(target_oid) {
-                    return Some(value_bytes);
+                    return Some((critical, value_bytes));
                 }
             }
             return None;
