@@ -8,7 +8,9 @@ use std::{fs, path::Path};
 #[cfg(feature = "jp-trust-anchors")]
 use sorane_trust::parse_x509_der;
 use sorane_trust::{
-    LtvEvidenceBundle, LtvUpgradeRequest, TrustError, X509CertSummary,
+    AuthorityAccessInfo, CertificateQualificationReport, CryptoPolicy, EidasValidationReport,
+    JadesProtectedHeader, LtvEvidenceBundle, LtvUpgradeRequest, QcStatements, SemanticIdentifier,
+    TrustError, TrustListPool, TrustListSnapshot, VerifiedTrustList, X509CertSummary,
     build_ltv_upgrade_request_bytes, build_sha256_timestamp_req_der, sha256_bytes, sha256_hex,
 };
 
@@ -20,6 +22,16 @@ fn core_trust_types_are_send_and_sync() {
     assert_send_sync::<X509CertSummary>();
     assert_send_sync::<LtvEvidenceBundle>();
     assert_send_sync::<LtvUpgradeRequest>();
+    assert_send_sync::<QcStatements>();
+    assert_send_sync::<SemanticIdentifier>();
+    assert_send_sync::<AuthorityAccessInfo>();
+    assert_send_sync::<TrustListSnapshot>();
+    assert_send_sync::<VerifiedTrustList>();
+    assert_send_sync::<TrustListPool>();
+    assert_send_sync::<CertificateQualificationReport>();
+    assert_send_sync::<EidasValidationReport>();
+    assert_send_sync::<CryptoPolicy>();
+    assert_send_sync::<JadesProtectedHeader>();
 }
 
 #[cfg(feature = "jp-trust-anchors")]
