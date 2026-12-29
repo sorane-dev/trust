@@ -1,27 +1,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Sans-IO, zero-dependency, bounded RFC 9052 `COSE_Sign1` parser and verifier tailored
-//! for C2PA Content Credentials (`C2PA Technical Specification 2.2–2.5`) and CAWG identity
-//! signatures.
+//! Sans-IO, zero-dependency, bounded RFC 9052 `COSE_Sign1` parser, verifier, and two-phase
+//! builder tailored for C2PA Content Credentials (`C2PA Technical Specification 2.2–2.5`)
+//! and CAWG identity signatures.
 //!
 //! Supports:
 //! - Tagged (`CBOR Tag 18`) and untagged `COSE_Sign1` structures (definite-length CBOR only).
 //! - Detached and attached payloads with exact RFC 9052 `Sig_structure` reconstruction.
 //! - `ES256`, `ES384`, `ES512`, `PS256`, `PS384`, `PS512`, `RS256`, `RS384`, `RS512`.
-//! - `x5chain` extraction (preferring RFC 9360 integer header label `33` over legacy string `"x5chain"`).
+//! - `x5chain` extraction and encoding (RFC 9360 integer header label `33`).
 //! - Unprotected C2PA `sigTst2` (v2 4-element `CounterSignature` RFC 3161 timestamps) and
 //!   legacy `sigTst` RFC 3161 timestamps.
-//! - Unprotected C2PA `rVals` stapled OCSP responses (`ocspVals`) and CRLs (`crlVals`) fed
-//!   directly into offline PKI path & revocation validation.
+//! - Unprotected C2PA `rVals` stapled OCSP responses (`ocspVals`) and CRLs (`crlVals`) and
+//!   optional `"pad"` reservation bytes.
 
 use serde::{Deserialize, Serialize};
 
-use crate::{error::TrustError, x509::MAX_CERT_DER_BYTES};
+use crate::{error::TrustError, jades::der_ecdsa_sig_to_p1363, x509::MAX_CERT_DER_BYTES};
 
 #[cfg(feature = "verification")]
 use crate::{
     c2pa::{C2paCertProfileReport, C2paCertRole, inspect_c2pa_cert_profile},
     certificate::EmbeddedCertificate,
+    cms_sign::{DigestAlgorithm, build_timestamp_req_der},
     eidas::{CryptoPolicy, EidasValidationReport, evaluate_eidas_signature},
     hash::sha256_hex,
     jades::{p1363_to_der_ecdsa_sig, rsassa_pss_alg_id},
@@ -38,6 +39,7 @@ const MAX_CBOR_COLLECTION_LEN: usize = 4_096;
 const MAX_X5CHAIN_CERTS: usize = 16;
 const MAX_REVOCATION_VALS: usize = 32;
 const MAX_TIMESTAMP_TOKENS: usize = 16;
+const MAX_PAD_BYTES: usize = 1024 * 1024;
 
 /// COSE signature algorithm identifier (RFC 9053 / IANA COSE Algorithms registry).
 #[non_exhaustive]
@@ -96,6 +98,33 @@ impl CoseAlgorithm {
             Self::Rs384 => -258,
             Self::Rs512 => -259,
             Self::Other(id) => id,
+        }
+    }
+
+    /// Return the IEEE P1363 ECDSA coordinate byte length (`32`, `48`, or `66`) for ECDSA
+    /// algorithms, or `None` for RSA / other algorithms.
+    pub const fn ecdsa_coord_len(self) -> Option<usize> {
+        match self {
+            Self::Es256 => Some(32),
+            Self::Es384 => Some(48),
+            Self::Es512 => Some(66),
+            _ => None,
+        }
+    }
+
+    /// Return a canonical algorithm identifier string suitable for [`crate::CryptoPolicy::check_algorithm`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
+            Self::Es512 => "ES512",
+            Self::Ps256 => "PS256",
+            Self::Ps384 => "PS384",
+            Self::Ps512 => "PS512",
+            Self::Rs256 => "RS256",
+            Self::Rs384 => "RS384",
+            Self::Rs512 => "RS512",
+            Self::Other(_) => "OTHER",
         }
     }
 }
@@ -1005,6 +1034,385 @@ fn extract_rvals(val: &CborValue) -> Result<StapledRevocationValues, TrustError>
     })
 }
 
+fn encode_cbor_int(val: i64, out: &mut Vec<u8>) {
+    if val >= 0 {
+        encode_cbor_head(0, val as u64, out);
+    } else {
+        // CBOR major type 1 encodes negative integer n as (-1 - n).
+        let encoded = (-1i128 - i128::from(val)) as u64;
+        encode_cbor_head(1, encoded, out);
+    }
+}
+
+fn encode_cbor_x5chain(certs: &[Vec<u8>], out: &mut Vec<u8>) {
+    if certs.len() == 1 {
+        encode_cbor_bstr(&certs[0], out);
+    } else {
+        encode_cbor_head(4, certs.len() as u64, out);
+        for cert in certs {
+            encode_cbor_bstr(cert, out);
+        }
+    }
+}
+
+/// Options controlling Sans-IO RFC 9052 / C2PA `COSE_Sign1` generation.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoseSign1Options {
+    /// COSE signature algorithm (`alg`, protected header label `1`).
+    pub algorithm: CoseAlgorithm,
+    /// Wrap the `COSE_Sign1` 4-element array in CBOR Tag `18` (`0xD2`, default: `true`).
+    pub use_tag_18: bool,
+    /// Omit the payload from the `COSE_Sign1` array (encode CBOR `null`), signing the payload
+    /// as a detached byte slice in `Sig_structure` (default: `true`, standard in C2PA).
+    pub detached_payload: bool,
+    /// Optional RFC 9052 `external_aad` bytes included in `Sig_structure` (default: empty).
+    pub external_aad: Vec<u8>,
+    /// Optional COSE key identifier (`kid`, protected header label `4`).
+    pub kid: Option<Vec<u8>>,
+    /// Place `x5chain` (RFC 9360 label `33`) in the protected header (default: `true` per
+    /// C2PA Spec 2.2+). When `false`, places label `33` in the unprotected header.
+    pub x5chain_in_protected: bool,
+    /// Optional stapled RFC 6960 DER `OCSPResponse` blobs placed in unprotected `rVals.ocspVals`.
+    pub stapled_ocsp_responses: Vec<Vec<u8>>,
+    /// Optional stapled X.509 CRL DER blobs placed in unprotected `rVals.crlVals`.
+    pub stapled_crls: Vec<Vec<u8>>,
+    /// Optional zero-byte padding length placed in unprotected `"pad"` (useful for C2PA
+    /// fixed-size JUMBF signature box reservation).
+    pub pad_size: Option<usize>,
+}
+
+impl CoseSign1Options {
+    /// Create C2PA-standard `COSE_Sign1` signing options (Tag 18, detached payload, protected
+    /// `x5chain` under label `33`) for the given algorithm.
+    pub fn new(algorithm: CoseAlgorithm) -> Self {
+        Self {
+            algorithm,
+            use_tag_18: true,
+            detached_payload: true,
+            external_aad: Vec::new(),
+            kid: None,
+            x5chain_in_protected: true,
+            stapled_ocsp_responses: Vec::new(),
+            stapled_crls: Vec::new(),
+            pad_size: None,
+        }
+    }
+}
+
+/// Prepared two-phase RFC 9052 / C2PA `COSE_Sign1` signing state (Sans-IO).
+///
+/// 1. Pass [`PreparedCoseSign1::tbs_bytes`] (`Sig_structure`) to an external signer
+///    (Cloud KMS, HSM/PKCS#11, WebCrypto).
+/// 2. Optionally build a C2PA v2 `sigTst2` timestamp request over
+///    [`PreparedCoseSign1::countersign_tbs`] (or `PreparedCoseSign1::build_sig_tst2_request`
+///    when the `verification` feature is enabled).
+/// 3. Assemble the final CBOR `COSE_Sign1` via [`PreparedCoseSign1::finalize`] (or
+///    [`PreparedCoseSign1::finalize_der_ecdsa`] when an ECDSA KMS returns ASN.1 DER).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCoseSign1 {
+    algorithm: CoseAlgorithm,
+    protected_header_bytes: Vec<u8>,
+    external_aad: Vec<u8>,
+    embedded_payload: Option<Vec<u8>>,
+    tbs_sig_structure: Vec<u8>,
+    unprotected_x5chain: Vec<Vec<u8>>,
+    stapled_ocsp_responses: Vec<Vec<u8>>,
+    stapled_crls: Vec<Vec<u8>>,
+    use_tag_18: bool,
+    pad_size: Option<usize>,
+}
+
+impl PreparedCoseSign1 {
+    /// Exact RFC 9052 §4.4 CBOR `Sig_structure` bytes that the signing key must sign.
+    pub fn tbs_bytes(&self) -> &[u8] {
+        &self.tbs_sig_structure
+    }
+
+    /// Exact serialized CBOR protected-header bytes.
+    pub fn protected_header_bytes(&self) -> &[u8] {
+        &self.protected_header_bytes
+    }
+
+    /// Configured COSE signature algorithm.
+    pub const fn algorithm(&self) -> CoseAlgorithm {
+        self.algorithm
+    }
+
+    /// Build the C2PA v2 `sigTst2` 4-element `CounterSignature` CBOR TBS bytes over the
+    /// computed `raw_signature` bytes (`["CounterSignature", protected, aad, signature]`).
+    pub fn countersign_tbs(&self, raw_signature: &[u8]) -> Vec<u8> {
+        build_c2pa_countersign_tbs(
+            &self.protected_header_bytes,
+            &self.external_aad,
+            raw_signature,
+        )
+    }
+
+    /// Build a DER-encoded RFC 3161 `TimeStampReq` for C2PA v2 `sigTst2` over the computed
+    /// `raw_signature` bytes (IEEE P1363 `(r || s)` for ECDSA).
+    #[cfg(feature = "verification")]
+    pub fn build_sig_tst2_request(
+        &self,
+        digest_alg: DigestAlgorithm,
+        raw_signature: &[u8],
+    ) -> Result<Vec<u8>, TrustError> {
+        if raw_signature.is_empty() {
+            return Err(TrustError::CertificateValidation(
+                "COSE signature bytes must not be empty".into(),
+            ));
+        }
+        let countersign_tbs = self.countersign_tbs(raw_signature);
+        build_timestamp_req_der(digest_alg, &countersign_tbs)
+    }
+
+    /// Assemble the final CBOR-encoded RFC 9052 / C2PA `COSE_Sign1` structure from
+    /// `raw_signature` (IEEE P1363 `(r || s)` for ECDSA; raw octet string for RSA) and
+    /// optional C2PA v2 `sigTst2` RFC 3161 `TimeStampToken` DER blobs.
+    pub fn finalize(
+        self,
+        raw_signature: &[u8],
+        sig_tst2_tokens: &[Vec<u8>],
+    ) -> Result<Vec<u8>, TrustError> {
+        if raw_signature.is_empty() {
+            return Err(TrustError::CertificateValidation(
+                "COSE_Sign1 signature bytes must not be empty".into(),
+            ));
+        }
+        if let Some(coord_len) = self.algorithm.ecdsa_coord_len()
+            && raw_signature.len() != coord_len * 2
+        {
+            return Err(TrustError::CertificateValidation(format!(
+                "invalid {} COSE signature length: expected {} bytes (IEEE P1363 r||s), got {}",
+                self.algorithm.as_str(),
+                coord_len * 2,
+                raw_signature.len()
+            )));
+        }
+        if sig_tst2_tokens.len() > MAX_TIMESTAMP_TOKENS {
+            return Err(TrustError::SizeLimit(format!(
+                "C2PA sigTst2 exceeds {MAX_TIMESTAMP_TOKENS} timestamp tokens"
+            )));
+        }
+        for tok in sig_tst2_tokens {
+            if tok.is_empty() {
+                return Err(TrustError::CertificateValidation(
+                    "C2PA sigTst2 token DER must not be empty".into(),
+                ));
+            }
+        }
+
+        // Count unprotected header map entries.
+        let has_unprot_x5chain = !self.unprotected_x5chain.is_empty();
+        let has_sig_tst2 = !sig_tst2_tokens.is_empty();
+        let has_rvals = !self.stapled_ocsp_responses.is_empty() || !self.stapled_crls.is_empty();
+        let has_pad = self.pad_size.is_some();
+        let unprot_len = usize::from(has_unprot_x5chain)
+            + usize::from(has_sig_tst2)
+            + usize::from(has_rvals)
+            + usize::from(has_pad);
+
+        let mut out = Vec::with_capacity(
+            64 + self.protected_header_bytes.len()
+                + self.embedded_payload.as_ref().map_or(0, Vec::len)
+                + raw_signature.len()
+                + self.pad_size.unwrap_or(0),
+        );
+
+        if self.use_tag_18 {
+            encode_cbor_head(6, 18, &mut out);
+        }
+        encode_cbor_head(4, 4, &mut out);
+
+        // [0] protected header bstr
+        encode_cbor_bstr(&self.protected_header_bytes, &mut out);
+
+        // [1] unprotected header map
+        encode_cbor_head(5, unprot_len as u64, &mut out);
+        if has_unprot_x5chain {
+            encode_cbor_int(33, &mut out);
+            encode_cbor_x5chain(&self.unprotected_x5chain, &mut out);
+        }
+        if has_sig_tst2 {
+            encode_cbor_tstr("sigTst2", &mut out);
+            encode_cbor_head(5, 1, &mut out);
+            encode_cbor_tstr("tstTokens", &mut out);
+            encode_cbor_head(4, sig_tst2_tokens.len() as u64, &mut out);
+            for tok in sig_tst2_tokens {
+                encode_cbor_head(5, 1, &mut out);
+                encode_cbor_tstr("val", &mut out);
+                encode_cbor_bstr(tok, &mut out);
+            }
+        }
+        if has_rvals {
+            encode_cbor_tstr("rVals", &mut out);
+            let rvals_len = usize::from(!self.stapled_ocsp_responses.is_empty())
+                + usize::from(!self.stapled_crls.is_empty());
+            encode_cbor_head(5, rvals_len as u64, &mut out);
+            if !self.stapled_ocsp_responses.is_empty() {
+                encode_cbor_tstr("ocspVals", &mut out);
+                encode_cbor_head(4, self.stapled_ocsp_responses.len() as u64, &mut out);
+                for ocsp in &self.stapled_ocsp_responses {
+                    encode_cbor_bstr(ocsp, &mut out);
+                }
+            }
+            if !self.stapled_crls.is_empty() {
+                encode_cbor_tstr("crlVals", &mut out);
+                encode_cbor_head(4, self.stapled_crls.len() as u64, &mut out);
+                for crl in &self.stapled_crls {
+                    encode_cbor_bstr(crl, &mut out);
+                }
+            }
+        }
+        if let Some(pad_len) = self.pad_size {
+            encode_cbor_tstr("pad", &mut out);
+            let pad = vec![0u8; pad_len];
+            encode_cbor_bstr(&pad, &mut out);
+        }
+
+        // [2] payload (bstr or null)
+        match &self.embedded_payload {
+            Some(payload) => encode_cbor_bstr(payload, &mut out),
+            None => out.push(0xF6), // CBOR null
+        }
+
+        // [3] signature bstr
+        encode_cbor_bstr(raw_signature, &mut out);
+
+        if out.len() > MAX_COSE_BYTES {
+            return Err(TrustError::SizeLimit(format!(
+                "COSE_Sign1 output exceeds {MAX_COSE_BYTES} bytes"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Convenience finalizer for external ECDSA signers (KMS / PKCS#11 / OpenSSL) that return
+    /// ASN.1 DER `Ecdsa-Sig-Value` instead of RFC 9053 IEEE P1363 `(r || s)` bytes.
+    pub fn finalize_der_ecdsa(
+        self,
+        der_signature: &[u8],
+        sig_tst2_tokens: &[Vec<u8>],
+    ) -> Result<Vec<u8>, TrustError> {
+        let Some(coord_len) = self.algorithm.ecdsa_coord_len() else {
+            return Err(TrustError::Unsupported(format!(
+                "finalize_der_ecdsa is only valid for ECDSA algorithms, not {}",
+                self.algorithm.as_str()
+            )));
+        };
+        let p1363 = der_ecdsa_sig_to_p1363(der_signature, coord_len)?;
+        self.finalize(&p1363, sig_tst2_tokens)
+    }
+}
+
+/// Prepare a two-phase RFC 9052 / C2PA `COSE_Sign1` signing structure without invoking any
+/// signing key.
+pub fn prepare_cose_sign1(
+    payload: &[u8],
+    signer_cert_der: &[u8],
+    chain_certs_der: &[Vec<u8>],
+    options: &CoseSign1Options,
+) -> Result<PreparedCoseSign1, TrustError> {
+    if matches!(options.algorithm, CoseAlgorithm::Other(_)) {
+        return Err(TrustError::Unsupported(format!(
+            "unsupported COSE_Sign1 signing algorithm id {}",
+            options.algorithm.cose_id()
+        )));
+    }
+    if signer_cert_der.is_empty() || signer_cert_der.len() > MAX_CERT_DER_BYTES {
+        return Err(TrustError::SizeLimit(
+            "COSE_Sign1 signer certificate DER size out of bounds".into(),
+        ));
+    }
+    if options.stapled_ocsp_responses.len() > MAX_REVOCATION_VALS
+        || options.stapled_crls.len() > MAX_REVOCATION_VALS
+    {
+        return Err(TrustError::SizeLimit(format!(
+            "COSE_Sign1 rVals exceeds {MAX_REVOCATION_VALS} entries"
+        )));
+    }
+    if let Some(pad_len) = options.pad_size
+        && pad_len > MAX_PAD_BYTES
+    {
+        return Err(TrustError::SizeLimit(format!(
+            "COSE_Sign1 pad_size exceeds {MAX_PAD_BYTES} bytes"
+        )));
+    }
+
+    let mut x5chain = Vec::with_capacity(1 + chain_certs_der.len());
+    x5chain.push(signer_cert_der.to_vec());
+    for extra in chain_certs_der {
+        if extra.as_slice() == signer_cert_der {
+            continue;
+        }
+        if extra.is_empty() || extra.len() > MAX_CERT_DER_BYTES {
+            return Err(TrustError::SizeLimit(
+                "COSE_Sign1 chain certificate DER size out of bounds".into(),
+            ));
+        }
+        if x5chain.len() >= MAX_X5CHAIN_CERTS {
+            return Err(TrustError::SizeLimit(format!(
+                "COSE_Sign1 x5chain exceeds {MAX_X5CHAIN_CERTS} certificates"
+            )));
+        }
+        x5chain.push(extra.clone());
+    }
+
+    // Encode deterministic protected header CBOR map: { 1: alg, [4: kid], [33: x5chain] }.
+    let prot_entries =
+        1usize + usize::from(options.kid.is_some()) + usize::from(options.x5chain_in_protected);
+    let mut protected_header_bytes = Vec::with_capacity(32 + signer_cert_der.len());
+    encode_cbor_head(5, prot_entries as u64, &mut protected_header_bytes);
+    encode_cbor_int(1, &mut protected_header_bytes);
+    encode_cbor_int(options.algorithm.cose_id(), &mut protected_header_bytes);
+    if let Some(ref kid) = options.kid {
+        encode_cbor_int(4, &mut protected_header_bytes);
+        encode_cbor_bstr(kid, &mut protected_header_bytes);
+    }
+    let unprotected_x5chain = if options.x5chain_in_protected {
+        encode_cbor_int(33, &mut protected_header_bytes);
+        encode_cbor_x5chain(&x5chain, &mut protected_header_bytes);
+        Vec::new()
+    } else {
+        x5chain
+    };
+
+    let tbs_sig_structure =
+        build_cose_sign1_tbs(&protected_header_bytes, &options.external_aad, payload);
+    let embedded_payload = (!options.detached_payload).then(|| payload.to_vec());
+
+    Ok(PreparedCoseSign1 {
+        algorithm: options.algorithm,
+        protected_header_bytes,
+        external_aad: options.external_aad.clone(),
+        embedded_payload,
+        tbs_sig_structure,
+        unprotected_x5chain,
+        stapled_ocsp_responses: options.stapled_ocsp_responses.clone(),
+        stapled_crls: options.stapled_crls.clone(),
+        use_tag_18: options.use_tag_18,
+        pad_size: options.pad_size,
+    })
+}
+
+/// Synchronously sign a `COSE_Sign1` structure using a Sans-IO signer closure
+/// (`sign_fn` receives `Sig_structure` TBS bytes and returns raw COSE signature bytes).
+pub fn sign_cose_sign1_with<F>(
+    payload: &[u8],
+    signer_cert_der: &[u8],
+    chain_certs_der: &[Vec<u8>],
+    options: &CoseSign1Options,
+    sig_tst2_tokens: &[Vec<u8>],
+    sign_fn: F,
+) -> Result<Vec<u8>, TrustError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, TrustError>,
+{
+    let prepared = prepare_cose_sign1(payload, signer_cert_der, chain_certs_der, options)?;
+    let sig = sign_fn(prepared.tbs_bytes())?;
+    prepared.finalize(&sig, sig_tst2_tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,5 +1442,45 @@ mod tests {
         cose.push(0xF6); // null payload
         encode_cbor_bstr(&[0u8; 64], &mut cose);
         assert!(parse_cose_sign1(&cose).is_err());
+    }
+
+    #[test]
+    fn prepares_and_finalizes_c2pa_cose_sign1_roundtrip_parse() {
+        let mut opts = CoseSign1Options::new(CoseAlgorithm::Es256);
+        opts.stapled_ocsp_responses = vec![b"mock-ocsp-der".to_vec()];
+        opts.stapled_crls = vec![b"mock-crl-der".to_vec()];
+        opts.pad_size = Some(16);
+
+        let prepared = prepare_cose_sign1(
+            b"c2pa-claim-bytes",
+            b"leaf-cert-der",
+            &[b"interm-cert-der".to_vec()],
+            &opts,
+        )
+        .expect("prepare cose");
+        assert_eq!(prepared.algorithm(), CoseAlgorithm::Es256);
+        // Wrong ECDSA length rejected.
+        assert!(prepared.clone().finalize(&[0xAAu8; 32], &[]).is_err());
+
+        let sig = [0x42u8; 64];
+        let cose_bytes = prepared
+            .finalize(&sig, &[b"mock-tst2-der".to_vec()])
+            .expect("finalize cose");
+        assert_eq!(cose_bytes[0], 0xD2); // CBOR Tag 18
+
+        let parsed = parse_cose_sign1(&cose_bytes).expect("parse built cose");
+        assert_eq!(parsed.algorithm, CoseAlgorithm::Es256);
+        assert_eq!(parsed.payload, None); // detached C2PA payload
+        assert_eq!(parsed.signature, sig.to_vec());
+        assert_eq!(
+            parsed.x5chain_ders,
+            vec![b"leaf-cert-der".to_vec(), b"interm-cert-der".to_vec()]
+        );
+        assert_eq!(parsed.sig_tst2_tokens, vec![b"mock-tst2-der".to_vec()]);
+        assert_eq!(
+            parsed.stapled_ocsp_responses,
+            vec![b"mock-ocsp-der".to_vec()]
+        );
+        assert_eq!(parsed.stapled_crls, vec![b"mock-crl-der".to_vec()]);
     }
 }

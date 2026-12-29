@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Sans-IO Compact JAdES Baseline B (`ETSI TS 119 182-1` / RFC 7515) parser and verifier.
+//! Sans-IO Compact JAdES Baseline B (`ETSI TS 119 182-1` / RFC 7515) parser, verifier,
+//! and two-phase builder (`prepare_compact_jades` / `PreparedCompactJades::finalize`).
 //!
-//! Used to authenticate JSON Lists of Trusted Entities (`ETSI TS 119 602` LoTE) and
+//! Used to sign and authenticate JSON Lists of Trusted Entities (`ETSI TS 119 602` LoTE) and
 //! other JSON Advanced Electronic Signatures without adding external JWS/JOSE crates.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
     error::TrustError,
-    hash::{decode_standard_base64, sha256_bytes},
-    x509::MAX_CERT_DER_BYTES,
+    hash::{base64_encode, decode_standard_base64, sha256_bytes},
+    x509::{MAX_CERT_DER_BYTES, read_tlv},
 };
 
 #[cfg(feature = "verification")]
@@ -567,6 +568,421 @@ pub(crate) fn rsassa_pss_alg_id(
     })
 }
 
+/// Supported JWS / Compact JAdES signature algorithms (`RFC 7518` / `ETSI TS 119 182-1`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum JadesAlgorithm {
+    /// RSASSA-PKCS1-v1_5 using SHA-256 (`RS256`).
+    Rs256,
+    /// RSASSA-PKCS1-v1_5 using SHA-384 (`RS384`).
+    Rs384,
+    /// RSASSA-PKCS1-v1_5 using SHA-512 (`RS512`).
+    Rs512,
+    /// RSASSA-PSS using SHA-256 and MGF1-SHA256 (`PS256`).
+    Ps256,
+    /// RSASSA-PSS using SHA-384 and MGF1-SHA384 (`PS384`).
+    Ps384,
+    /// RSASSA-PSS using SHA-512 and MGF1-SHA512 (`PS512`).
+    Ps512,
+    /// ECDSA using P-256 and SHA-256 (`ES256`).
+    Es256,
+    /// ECDSA using P-384 and SHA-384 (`ES384`).
+    Es384,
+    /// ECDSA using P-521 and SHA-512 (`ES512`).
+    Es512,
+}
+
+impl JadesAlgorithm {
+    /// Return the standard RFC 7518 `alg` header string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rs256 => "RS256",
+            Self::Rs384 => "RS384",
+            Self::Rs512 => "RS512",
+            Self::Ps256 => "PS256",
+            Self::Ps384 => "PS384",
+            Self::Ps512 => "PS512",
+            Self::Es256 => "ES256",
+            Self::Es384 => "ES384",
+            Self::Es512 => "ES512",
+        }
+    }
+
+    /// Parse a standard RFC 7518 `alg` header string.
+    pub fn from_alg_str(alg: &str) -> Option<Self> {
+        match alg {
+            "RS256" => Some(Self::Rs256),
+            "RS384" => Some(Self::Rs384),
+            "RS512" => Some(Self::Rs512),
+            "PS256" => Some(Self::Ps256),
+            "PS384" => Some(Self::Ps384),
+            "PS512" => Some(Self::Ps512),
+            "ES256" => Some(Self::Es256),
+            "ES384" => Some(Self::Es384),
+            "ES512" => Some(Self::Es512),
+            _ => None,
+        }
+    }
+
+    /// Return the IEEE P1363 ECDSA coordinate byte length (`32`, `48`, or `66`) for ECDSA
+    /// algorithms, or `None` for RSA algorithms.
+    pub const fn ecdsa_coord_len(self) -> Option<usize> {
+        match self {
+            Self::Es256 => Some(32),
+            Self::Es384 => Some(48),
+            Self::Es512 => Some(66),
+            _ => None,
+        }
+    }
+}
+
+/// Options controlling Sans-IO Compact JAdES Baseline B (`ETSI TS 119 182-1`) generation.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JadesSignOptions {
+    /// JWS `alg` parameter.
+    pub algorithm: JadesAlgorithm,
+    /// Optional `typ` header (defaults to `Some("JAdES")`).
+    pub typ: Option<String>,
+    /// Optional `cty` content type header (e.g., `Some("application/json")`).
+    pub cty: Option<String>,
+    /// Optional `kid` key identifier.
+    pub kid: Option<String>,
+    /// Optional signing time in UTC Unix seconds encoded as ISO-8601 `sigT` (automatically
+    /// listed in `crit` per `ETSI TS 119 182-1` §5.2.1).
+    pub signing_time_unix: Option<u64>,
+    /// Embed the signer leaf and intermediate chain in `x5c` (default: `true`).
+    pub embed_x5c: bool,
+    /// Embed the Base64url SHA-256 thumbprint of the signer leaf certificate in `x5t#S256`
+    /// (default: `true`, recommended by JAdES Baseline B).
+    pub embed_x5t_s256: bool,
+    /// Optional JAdES `sigPId` JSON value (automatically listed in `crit` when set).
+    pub sig_pid: Option<serde_json::Value>,
+    /// Optional extra `crit` parameter names (must be understood by JAdES verifiers).
+    pub extra_crit: Vec<String>,
+}
+
+impl JadesSignOptions {
+    /// Create default Compact JAdES Baseline B signing options for the given algorithm.
+    pub fn new(algorithm: JadesAlgorithm) -> Self {
+        Self {
+            algorithm,
+            typ: Some("JAdES".into()),
+            cty: None,
+            kid: None,
+            signing_time_unix: None,
+            embed_x5c: true,
+            embed_x5t_s256: true,
+            sig_pid: None,
+            extra_crit: Vec::new(),
+        }
+    }
+}
+
+/// Prepared two-phase Compact JAdES Baseline B signing state (Sans-IO).
+///
+/// Pass [`PreparedCompactJades::signing_input_bytes`] to an external signer (Cloud KMS,
+/// HSM/PKCS#11, CSC API, WebCrypto) and assemble the Compact JWS string via
+/// [`PreparedCompactJades::finalize`] (or [`PreparedCompactJades::finalize_der_ecdsa`] when
+/// the external ECDSA signer returns ASN.1 DER `Ecdsa-Sig-Value`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedCompactJades {
+    header: JadesProtectedHeader,
+    algorithm: JadesAlgorithm,
+    signing_input: String,
+}
+
+impl PreparedCompactJades {
+    /// Return the ASCII JWS signing input (`<base64url(header)>.<base64url(payload)>`).
+    pub fn signing_input(&self) -> &str {
+        &self.signing_input
+    }
+
+    /// Return the exact UTF-8/ASCII bytes that the signing key must sign.
+    pub fn signing_input_bytes(&self) -> &[u8] {
+        self.signing_input.as_bytes()
+    }
+
+    /// Return the constructed protected header.
+    pub fn protected_header(&self) -> &JadesProtectedHeader {
+        &self.header
+    }
+
+    /// Return the configured JAdES signature algorithm.
+    pub const fn algorithm(&self) -> JadesAlgorithm {
+        self.algorithm
+    }
+
+    /// Assemble the final Compact JAdES string (`<header>.<payload>.<signature>`) from raw
+    /// JWS signature bytes (IEEE P1363 `(r || s)` for `ES256`/`ES384`/`ES512`; raw octet
+    /// string for `RS*`/`PS*`).
+    pub fn finalize(self, raw_signature: &[u8]) -> Result<String, TrustError> {
+        if raw_signature.is_empty() {
+            return Err(TrustError::CertificateValidation(
+                "JAdES signature bytes must not be empty".into(),
+            ));
+        }
+        if let Some(coord_len) = self.algorithm.ecdsa_coord_len()
+            && raw_signature.len() != coord_len * 2
+        {
+            return Err(TrustError::CertificateValidation(format!(
+                "invalid {} signature length: expected {} bytes (IEEE P1363 r||s), got {}",
+                self.algorithm.as_str(),
+                coord_len * 2,
+                raw_signature.len()
+            )));
+        }
+        let sig_b64 = encode_base64url(raw_signature);
+        let compact = format!("{}.{sig_b64}", self.signing_input);
+        if compact.len() > MAX_JADES_BYTES {
+            return Err(TrustError::SizeLimit(format!(
+                "Compact JAdES output exceeds {MAX_JADES_BYTES} bytes"
+            )));
+        }
+        Ok(compact)
+    }
+
+    /// Convenience finalizer for external ECDSA signers (KMS / PKCS#11 / OpenSSL) that return
+    /// ASN.1 DER `Ecdsa-Sig-Value` instead of RFC 7518 IEEE P1363 `(r || s)` bytes.
+    pub fn finalize_der_ecdsa(self, der_signature: &[u8]) -> Result<String, TrustError> {
+        let Some(coord_len) = self.algorithm.ecdsa_coord_len() else {
+            return Err(TrustError::Unsupported(format!(
+                "finalize_der_ecdsa is only valid for ECDSA algorithms, not {}",
+                self.algorithm.as_str()
+            )));
+        };
+        let p1363 = der_ecdsa_sig_to_p1363(der_signature, coord_len)?;
+        self.finalize(&p1363)
+    }
+}
+
+/// Prepare a two-phase Compact JAdES Baseline B token without invoking any signing key.
+pub fn prepare_compact_jades(
+    payload: &[u8],
+    signer_cert_der: &[u8],
+    chain_certs_der: &[Vec<u8>],
+    options: &JadesSignOptions,
+) -> Result<PreparedCompactJades, TrustError> {
+    if payload.is_empty() {
+        return Err(TrustError::CertificateValidation(
+            "JAdES payload must not be empty".into(),
+        ));
+    }
+    if signer_cert_der.is_empty() || signer_cert_der.len() > MAX_CERT_DER_BYTES {
+        return Err(TrustError::SizeLimit(
+            "JAdES signer certificate DER size out of bounds".into(),
+        ));
+    }
+    if !options.embed_x5c && !options.embed_x5t_s256 {
+        return Err(TrustError::CertificateValidation(
+            "JAdES Baseline B requires at least one of embed_x5c or embed_x5t_s256".into(),
+        ));
+    }
+
+    let mut x5c = Vec::new();
+    if options.embed_x5c {
+        let mut chain_total = 1usize;
+        x5c.push(base64_encode(signer_cert_der));
+        for extra in chain_certs_der {
+            if extra.as_slice() == signer_cert_der {
+                continue;
+            }
+            if extra.is_empty() || extra.len() > MAX_CERT_DER_BYTES {
+                return Err(TrustError::SizeLimit(
+                    "JAdES intermediate certificate DER size out of bounds".into(),
+                ));
+            }
+            chain_total += 1;
+            if chain_total > MAX_X5C_CERTS {
+                return Err(TrustError::SizeLimit(format!(
+                    "JAdES x5c chain exceeds {MAX_X5C_CERTS} certificates"
+                )));
+            }
+            x5c.push(base64_encode(extra));
+        }
+    }
+
+    let x5t_s256 = options
+        .embed_x5t_s256
+        .then(|| encode_base64url(&sha256_bytes(signer_cert_der)));
+
+    let sig_t = options
+        .signing_time_unix
+        .map(format_unix_iso8601_utc)
+        .transpose()?;
+
+    let mut crit: Vec<String> = Vec::new();
+    if sig_t.is_some() {
+        crit.push("sigT".into());
+    }
+    if options.sig_pid.is_some() {
+        crit.push("sigPId".into());
+    }
+    for extra in &options.extra_crit {
+        if !extra.is_empty() && !crit.iter().any(|c| c == extra) {
+            crit.push(extra.clone());
+        }
+    }
+
+    let header = JadesProtectedHeader {
+        alg: options.algorithm.as_str().to_owned(),
+        typ: options.typ.clone(),
+        cty: options.cty.clone(),
+        kid: options.kid.clone(),
+        x5c,
+        x5t_s256,
+        sig_t,
+        crit,
+        sig_pid: options.sig_pid.clone(),
+        b64: None,
+    };
+
+    let header_json = serde_json::to_vec(&header).map_err(|err| {
+        TrustError::CertificateValidation(format!("failed to serialize JAdES header JSON: {err}"))
+    })?;
+    let protected_header_b64 = encode_base64url(&header_json);
+    let payload_b64 = encode_base64url(payload);
+    let signing_input = format!("{protected_header_b64}.{payload_b64}");
+    if signing_input.len() > MAX_JADES_BYTES {
+        return Err(TrustError::SizeLimit(format!(
+            "Compact JAdES signing input exceeds {MAX_JADES_BYTES} bytes"
+        )));
+    }
+
+    Ok(PreparedCompactJades {
+        header,
+        algorithm: options.algorithm,
+        signing_input,
+    })
+}
+
+/// Synchronously sign a Compact JAdES Baseline B token using a Sans-IO signer closure
+/// (`sign_fn` receives `signing_input_bytes` and returns raw JWS signature bytes).
+pub fn sign_compact_jades_with<F>(
+    payload: &[u8],
+    signer_cert_der: &[u8],
+    chain_certs_der: &[Vec<u8>],
+    options: &JadesSignOptions,
+    sign_fn: F,
+) -> Result<String, TrustError>
+where
+    F: FnOnce(&[u8]) -> Result<Vec<u8>, TrustError>,
+{
+    let prepared = prepare_compact_jades(payload, signer_cert_der, chain_certs_der, options)?;
+    let sig = sign_fn(prepared.signing_input_bytes())?;
+    prepared.finalize(&sig)
+}
+
+/// Convert an ASN.1 DER-encoded ECDSA signature (`SEQUENCE { r INTEGER, s INTEGER }`) into
+/// fixed-width IEEE P1363 `(r || s)` format required by RFC 7518 (JWS / JAdES) and RFC 9053
+/// (COSE_Sign1 / C2PA).
+///
+/// Typical `coord_len` values: `32` (`ES256` / P-256), `48` (`ES384` / P-384), `66` (`ES512` / P-521).
+pub fn der_ecdsa_sig_to_p1363(der: &[u8], coord_len: usize) -> Result<Vec<u8>, TrustError> {
+    if coord_len == 0 || coord_len > 128 {
+        return Err(TrustError::CertificateValidation(
+            "invalid ECDSA coordinate length".into(),
+        ));
+    }
+    let Some((0x30, body, trailing)) = read_tlv(der) else {
+        return Err(TrustError::CertificateValidation(
+            "invalid DER ECDSA signature: expected ASN.1 SEQUENCE".into(),
+        ));
+    };
+    if !trailing.is_empty() {
+        return Err(TrustError::CertificateValidation(
+            "trailing bytes after DER ECDSA signature SEQUENCE".into(),
+        ));
+    }
+    let Some((0x02, r_raw, rest)) = read_tlv(body) else {
+        return Err(TrustError::CertificateValidation(
+            "invalid DER ECDSA signature: missing INTEGER r".into(),
+        ));
+    };
+    let Some((0x02, s_raw, end)) = read_tlv(rest) else {
+        return Err(TrustError::CertificateValidation(
+            "invalid DER ECDSA signature: missing INTEGER s".into(),
+        ));
+    };
+    if !end.is_empty() {
+        return Err(TrustError::CertificateValidation(
+            "trailing elements inside DER ECDSA signature SEQUENCE".into(),
+        ));
+    }
+
+    let mut out = vec![0u8; coord_len * 2];
+    copy_der_uint_padded(r_raw, &mut out[..coord_len])?;
+    copy_der_uint_padded(s_raw, &mut out[coord_len..])?;
+    Ok(out)
+}
+
+fn copy_der_uint_padded(raw: &[u8], dest: &mut [u8]) -> Result<(), TrustError> {
+    if raw.is_empty() {
+        return Err(TrustError::CertificateValidation(
+            "DER ECDSA integer is empty".into(),
+        ));
+    }
+    if (raw[0] & 0x80) != 0 {
+        return Err(TrustError::CertificateValidation(
+            "DER ECDSA integer must be non-negative".into(),
+        ));
+    }
+    let stripped = if raw[0] == 0x00 {
+        if raw.len() == 1 {
+            return Err(TrustError::CertificateValidation(
+                "DER ECDSA integer must be positive".into(),
+            ));
+        }
+        &raw[1..]
+    } else {
+        raw
+    };
+    if stripped.len() > dest.len() {
+        return Err(TrustError::CertificateValidation(format!(
+            "DER ECDSA integer length {} exceeds coordinate size {}",
+            stripped.len(),
+            dest.len()
+        )));
+    }
+    if stripped.iter().all(|&b| b == 0) {
+        return Err(TrustError::CertificateValidation(
+            "DER ECDSA integer must be non-zero".into(),
+        ));
+    }
+    let offset = dest.len() - stripped.len();
+    dest[offset..].copy_from_slice(stripped);
+    Ok(())
+}
+
+pub(crate) fn format_unix_iso8601_utc(unix_secs: u64) -> Result<String, TrustError> {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    if !(0..=9999).contains(&year) {
+        return Err(TrustError::CertificateValidation(
+            "signing_time_unix is out of ISO-8601 range".into(),
+        ));
+    }
+    Ok(format!(
+        "{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,5 +1016,51 @@ mod tests {
         // alg: "none" must be rejected.
         let none_hdr = encode_base64url(br#"{"alg":"none"}"#);
         assert!(parse_compact_jades(&format!("{none_hdr}.{pay}.{sig}")).is_err());
+    }
+
+    #[test]
+    fn prepares_and_finalizes_compact_jades_and_converts_der_ecdsa() {
+        let mut opts = JadesSignOptions::new(JadesAlgorithm::Es256);
+        opts.cty = Some("application/json".into());
+        opts.signing_time_unix = Some(1_780_272_000); // 2026-06-01T00:00:00Z
+
+        let prepared = prepare_compact_jades(br#"{"lote":true}"#, b"fake-cert-der", &[], &opts)
+            .expect("prepare");
+        assert_eq!(
+            prepared.protected_header().sig_t.as_deref(),
+            Some("2026-06-01T00:00:00Z")
+        );
+        assert_eq!(prepared.protected_header().crit, vec!["sigT"]);
+
+        // Wrong P1363 length rejected.
+        assert!(prepared.clone().finalize(&[0x11u8; 32]).is_err());
+
+        // DER ECDSA conversion round-trip.
+        let mut p1363 = [0u8; 64];
+        p1363[0] = 0x80; // needs leading 0x00 in DER
+        p1363[31] = 0x01;
+        p1363[63] = 0x02; // short integer in DER
+        let der_sig = {
+            // SEQUENCE { INTEGER (0x00, 0x80, ... 0x01), INTEGER (0x02) }
+            let mut r = vec![0x02, 33, 0x00];
+            r.extend_from_slice(&p1363[..32]);
+            let s = vec![0x02, 1, 0x02];
+            let mut seq = vec![0x30, (r.len() + s.len()) as u8];
+            seq.extend_from_slice(&r);
+            seq.extend_from_slice(&s);
+            seq
+        };
+        assert_eq!(
+            der_ecdsa_sig_to_p1363(&der_sig, 32).expect("der to p1363"),
+            p1363.to_vec()
+        );
+
+        let compact = prepared
+            .finalize_der_ecdsa(&der_sig)
+            .expect("finalize der ecdsa");
+        let parsed = parse_compact_jades(&compact).expect("parse built jades");
+        assert_eq!(parsed.signature, p1363.to_vec());
+        assert_eq!(parsed.payload, br#"{"lote":true}"#);
+        assert_eq!(parsed.x5c_ders, vec![b"fake-cert-der".to_vec()]);
     }
 }
