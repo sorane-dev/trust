@@ -26,6 +26,7 @@ pub mod lote;
 pub mod ltv_bundle;
 #[cfg(feature = "verification")]
 pub mod pki;
+pub mod preflight;
 #[cfg(feature = "verification")]
 pub mod timestamp;
 pub mod trust_anchors;
@@ -49,13 +50,15 @@ pub use cades::{
 };
 #[cfg(feature = "verification")]
 pub use cms_sign::{
-    CmsSignOptions, CmsSigner, DigestAlgorithm, PreparedCmsSignature, SignatureAlgorithm,
+    CadesLtvAttachments, CadesSignaturePolicy, CmsSignOptions, CmsSigner, DigestAlgorithm,
+    PreparedCmsSignature, SignatureAlgorithm, build_cades_ats_v3_hash_index,
     build_timestamp_req_der, prepare_detached_cms, prepare_detached_cms_slices, sign_detached_cms,
-    sign_detached_cms_slices,
+    sign_detached_cms_slices, upgrade_cms_to_cades_lt_lta,
 };
 pub use cose::{
-    CoseAlgorithm, MAX_COSE_BYTES, ParsedCoseSign1, build_c2pa_countersign_tbs,
-    build_cose_sign1_tbs, parse_cose_sign1,
+    CoseAlgorithm, CoseSign1Options, MAX_COSE_BYTES, ParsedCoseSign1, PreparedCoseSign1,
+    build_c2pa_countersign_tbs, build_cose_sign1_tbs, parse_cose_sign1, prepare_cose_sign1,
+    sign_cose_sign1_with,
 };
 #[cfg(feature = "verification")]
 pub use cose::{CoseSign1VerificationReport, verify_cose_sign1};
@@ -70,14 +73,15 @@ pub use eidas::{determine_timestamp_qualification, evaluate_eidas_signature};
 pub use error::TrustError;
 pub use eudi::{EudiCertProfileReport, EudiCertRole, inspect_eudi_wallet_cert_profile};
 pub use hash::{base64_encode, decode_standard_base64, sha256_bytes, sha256_hex};
+pub use jades::{
+    JadesAlgorithm, JadesProtectedHeader, JadesSignOptions, MAX_JADES_BYTES, ParsedCompactJades,
+    PreparedCompactJades, decode_base64url, der_ecdsa_sig_to_p1363, encode_base64url,
+    parse_compact_jades, prepare_compact_jades, sign_compact_jades_with,
+};
 #[cfg(feature = "verification")]
 pub use jades::{
     JadesPathVerificationResult, JadesVerificationResult, verify_compact_jades,
     verify_compact_jades_with_validator,
-};
-pub use jades::{
-    JadesProtectedHeader, MAX_JADES_BYTES, ParsedCompactJades, decode_base64url, encode_base64url,
-    parse_compact_jades,
 };
 pub use lote::{MAX_LOTE_JSON_BYTES, parse_lote_json};
 #[cfg(feature = "verification")]
@@ -88,6 +92,9 @@ pub use ltv_bundle::{
 };
 #[cfg(feature = "verification")]
 pub use pki::SigningEkuPolicy;
+pub use preflight::{
+    SigningPreflightInput, SigningPreflightReport, SigningTargetProfile, check_signing_preflight,
+};
 pub use trust_anchors::{
     PublicTrustAnchor, PublicTrustPreset, all_trust_presets, jp_public_document_anchor_ders,
     jp_public_document_anchors, jp_public_document_intermediate_ders,
