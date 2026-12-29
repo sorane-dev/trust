@@ -14,6 +14,11 @@ Clean-room, `#![forbid(unsafe_code)]`, Sans-IO Rust foundation for:
 
 Shared across [`sorane-pdf`](https://github.com/sorane-dev/pdf) (PAdES) and [`sorane-xml`](https://github.com/sorane-dev/xml) (XMLDSig / XAdES), with zero dependency on XML or PDF parsers and full `wasm32-unknown-unknown` compatibility.
 
+## Workspace Crates
+
+- [`sorane-trust`](Cargo.toml) (`v0.2.1`): X.509, PKI path/revocation validation, CMS/CAdES, RFC 3161 timestamps, Trust Lists/LoTE, JAdES, eIDAS, EUDI Wallet, C2PA/`COSE_Sign1`, and Japanese public CA trust anchors.
+- [`sorane-trust-artifacts`](crates/sorane-trust-artifacts/Cargo.toml) (`v0.1.0`): Clean-room, Sans-IO, `wasm32-unknown-unknown`-compatible cryptographic artifact inspection & encryption (`keys`: JWK/JWKS & OpenSSH keys/certs; `attestation`: Sigstore bundles, DSSE, in-toto/SLSA; `openpgp-sym`: RFC 9580 OpenPGP v6 AES-256-GCM AEAD; `age`: `age-encryption.org/v1` X25519 / `ssh-ed25519` / ML-KEM-768 hybrid).
+
 ## Features
 
 | Feature | Default | Description |

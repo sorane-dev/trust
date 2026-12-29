@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/sorane-trust-artifacts"]
+resolver = "3"
+
 [package]
 name = "sorane-trust"
 version = "0.2.1"
@@ -10,7 +14,7 @@ repository = "https://github.com/sorane-dev/trust"
 readme = "README.md"
 keywords = ["x509", "pki", "eidas", "c2pa", "wasm"]
 categories = ["cryptography", "authentication", "wasm"]
-exclude = [".github/"]
+exclude = [".github/", "crates/"]
 
 [package.metadata.docs.rs]
 all-features = true

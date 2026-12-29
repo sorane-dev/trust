@@ -1,0 +1,36 @@
+[package]
+name = "sorane-trust-artifacts"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+description = "Clean-room, Sans-IO pure-Rust cryptographic artifact inspection and encryption (JWK/JWKS, OpenSSH keys/certs, Sigstore/in-toto attestations, RFC 9580 OpenPGP v6 AEAD, and age v1 / ML-KEM-768 hybrid)"
+homepage = "https://sorane.dev"
+repository = "https://github.com/sorane-dev/trust"
+readme = "README.md"
+keywords = ["jwk", "openssh", "sigstore", "openpgp", "age"]
+categories = ["cryptography", "encoding", "wasm"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["keys", "attestation", "age", "openpgp-sym"]
+keys = ["dep:base64", "dep:serde_json", "dep:sha2"]
+attestation = ["dep:base64", "dep:serde_json"]
+age = ["dep:base64", "dep:ed25519-dalek", "dep:hkdf", "dep:hmac", "dep:ml-kem", "dep:sha2", "dep:sha3", "dep:subtle"]
+openpgp-sym = ["dep:aes-gcm", "dep:base64", "dep:hkdf", "dep:sha2"]
+
+[dependencies]
+sorane-trust = { version = "0.2.1", path = "../..", default-features = false }
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"], optional = true }
+base64 = { version = "0.22", optional = true }
+ed25519-dalek = { version = "2.2", default-features = false, optional = true }
+hkdf = { version = "0.12", default-features = false, optional = true }
+hmac = { version = "0.12", default-features = false, optional = true }
+ml-kem = { version = "0.3.5", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
+sha3 = { version = "0.12", default-features = false, optional = true }
+subtle = { version = "2", optional = true }
