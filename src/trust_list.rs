@@ -6,7 +6,7 @@
 //! Format parsers in downstream crates (such as `sorane-xml` for ETSI TS 119 612 XML
 //! or JSON consumers for ETSI TS 119 602 LoTE) decode and verify their container
 //! signature first, then populate [`TrustListSnapshot`] to derive explicit trust anchors
-//! for [`crate::pki::CertificateValidationOptions`].
+//! for `CertificateValidationOptions` (when the `verification` feature is enabled).
 
 use serde::{Deserialize, Serialize};
 
