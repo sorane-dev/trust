@@ -19,7 +19,7 @@ env:
 
 jobs:
   check-and-test:
-    name: sorane-trust lint, docs, wasm32 & tests
+    name: sorane-trust workspace lint, docs, wasm32 & tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,14 +35,18 @@ jobs:
       - name: Format, clippy, rustdoc, wasm32, tests, and package check
         run: |
           cargo fmt --all --check
-          cargo clippy --locked --all-features --all-targets -- -D warnings
-          cargo clippy --locked --no-default-features --all-targets -- -D warnings
-          cargo clippy --locked --all-targets -- -D warnings
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
-          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features
-          cargo check --locked --target wasm32-unknown-unknown --all-features --lib
-          cargo check --locked --target wasm32-unknown-unknown --no-default-features --lib
-          cargo test --locked --no-default-features
-          cargo test --locked
-          cargo test --locked --all-features
-          cargo package --locked
+          cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
+          cargo clippy --locked -p sorane-trust --no-default-features --all-targets -- -D warnings
+          cargo clippy --locked -p sorane-trust --all-targets -- -D warnings
+          cargo clippy --locked -p sorane-trust-artifacts --no-default-features --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked -p sorane-trust --no-deps --no-default-features
+          cargo check --locked -p sorane-trust --target wasm32-unknown-unknown --all-features --lib
+          cargo check --locked -p sorane-trust --target wasm32-unknown-unknown --no-default-features --lib
+          cargo check --locked -p sorane-trust-artifacts --target wasm32-unknown-unknown --all-features --lib
+          cargo check --locked -p sorane-trust-artifacts --target wasm32-unknown-unknown --no-default-features --lib
+          cargo test --locked -p sorane-trust --no-default-features
+          cargo test --locked --workspace
+          cargo test --locked --workspace --all-features
+          cargo package --locked -p sorane-trust
+          cargo package --locked -p sorane-trust-artifacts
