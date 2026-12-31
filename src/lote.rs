@@ -175,7 +175,10 @@ fn parse_lote_pointer(val: &Value) -> Option<TrustListPointer> {
         val,
         &["LoTELocation", "loTELocation", "TSLLocation", "location"],
     )
-    .and_then(value_to_string)?;
+    .and_then(Value::as_str)?;
+    if !crate::x509::is_safe_http_url(loc) {
+        return None;
+    }
     let mut ptr = TrustListPointer::new(loc);
     ptr.territory = get_any(val, &["SchemeTerritory", "schemeTerritory"]).and_then(value_to_string);
     ptr.scheme_operator = get_any(val, &["SchemeOperatorName", "schemeOperatorName"])
@@ -567,5 +570,31 @@ mod tests {
             snap.services[0].cert_ders.len(),
             MAX_X509_CERTS_PER_IDENTITY
         );
+    }
+
+    #[test]
+    fn filters_unsafe_lote_pointer_locations() {
+        let lote_json = serde_json::json!({
+            "ListAndSchemeInformation": {
+                "LoTEVersionIdentifier": 1,
+                "LoTESequenceNumber": 2,
+                "SchemeTerritory": "EU",
+                "PointersToOtherLoTE": [
+                    {"LoTELocation": "https://lote.example.eu/de.json", "SchemeTerritory": "DE"},
+                    {"LoTELocation": "file:///etc/passwd", "SchemeTerritory": "XX"},
+                    {"LoTELocation": "ldap://ldap.example.eu/tl", "SchemeTerritory": "YY"},
+                    {"LoTELocation": "gopher://127.0.0.1:70/_", "SchemeTerritory": "ZZ"},
+                    {"LoTELocation": "https://user:pass@evil.example/tl.json", "SchemeTerritory": "AA"},
+                    {"LoTELocation": "https://lote.example.eu/fr.json\r\nX-Test: 1", "SchemeTerritory": "FR"}
+                ]
+            }
+        });
+        let snap = parse_lote_json(&serde_json::to_vec(&lote_json).expect("json")).expect("lote");
+        assert_eq!(snap.pointers.len(), 1);
+        assert_eq!(
+            snap.pointers[0].tsl_location,
+            "https://lote.example.eu/de.json"
+        );
+        assert_eq!(snap.pointers[0].territory.as_deref(), Some("DE"));
     }
 }

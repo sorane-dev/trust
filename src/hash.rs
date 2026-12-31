@@ -93,12 +93,58 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
 
 /// Compute lowercase hex SHA-256 digest of `data` using pure Rust (FIPS 180-4, no unsafe code).
 pub fn sha256_hex(data: &[u8]) -> String {
-    let digest = sha256_bytes(data);
+    encode_sha256_hex(&sha256_bytes(data))
+}
+
+pub(crate) fn encode_sha256_hex(digest: &[u8; 32]) -> String {
     let mut out = String::with_capacity(64);
-    for b in digest {
+    for &b in digest {
         let _ = write!(out, "{b:02x}");
     }
     out
+}
+
+/// Constant-time equality comparison for 32-byte digests (e.g. SHA-256).
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Parse a 64-hex-character SHA-256 digest string (ignoring ASCII whitespace and `:` separators)
+/// into raw 32 bytes.
+pub(crate) fn decode_sha256_hex_pin(raw: &str) -> Option<[u8; 32]> {
+    fn nibble(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    let mut hex_bytes = [0u8; 64];
+    let mut count = 0usize;
+    for b in raw.bytes() {
+        if b.is_ascii_whitespace() || b == b':' {
+            continue;
+        }
+        if count >= 64 {
+            return None;
+        }
+        hex_bytes[count] = nibble(b)?;
+        count += 1;
+    }
+    if count != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in hex_bytes.as_chunks::<2>().0.iter().enumerate() {
+        out[i] = (pair[0] << 4) | pair[1];
+    }
+    Some(out)
 }
 
 /// Pure-Rust standard Base64 encoder (RFC 4648) with zero optional crate dependencies.

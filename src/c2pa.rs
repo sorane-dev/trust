@@ -388,8 +388,10 @@ pub fn parse_c2pa_trust_list_json(
 /// [`TrustListPool`].
 ///
 /// Note: Official C2PA Conformance trust lists are distributed over HTTPS as unsigned
-/// PEM/JSON files; callers should verify transport integrity or pin digests via
-/// [`crate::trust_list::verify_pinned_der_entries`] before calling this helper.
+/// PEM/JSON files. For untrusted or remotely fetched lists, callers should use
+/// [`load_c2pa_trust_lists_into_pool_pinned`] to enforce constant-time SHA-256 digest
+/// pinning before ingestion (or verify individual DER anchors via
+/// [`crate::trust_list::verify_pinned_der_entries`]).
 pub fn load_c2pa_trust_lists_into_pool(
     pool: &mut TrustListPool,
     claim_trust_list: &[u8],
@@ -407,23 +409,107 @@ pub fn load_c2pa_trust_lists_into_pool(
             source_url: source_url.clone(),
         },
     )?;
-    pool.insert_or_update(claim_vtl)?;
 
-    if let Some(tsa_bytes) = tsa_trust_list {
-        let (tsa_snap, tsa_fmt) = parse_c2pa_auto(tsa_bytes, true)?;
-        let tsa_vtl = VerifiedTrustList::from_verified_signature(
-            tsa_snap,
-            TrustListVerificationMeta {
-                signature_format: tsa_fmt.to_owned(),
-                signer_cert_sha256: None,
-                verified_at_unix,
-                source_url,
-            },
-        )?;
+    let tsa_vtl = match tsa_trust_list {
+        Some(tsa_bytes) => {
+            let (tsa_snap, tsa_fmt) = parse_c2pa_auto(tsa_bytes, true)?;
+            Some(VerifiedTrustList::from_verified_signature(
+                tsa_snap,
+                TrustListVerificationMeta {
+                    signature_format: tsa_fmt.to_owned(),
+                    signer_cert_sha256: None,
+                    verified_at_unix,
+                    source_url,
+                },
+            )?)
+        }
+        None => None,
+    };
+
+    pool.insert_or_update(claim_vtl)?;
+    if let Some(tsa_vtl) = tsa_vtl {
         pool.insert_or_update(tsa_vtl)?;
     }
 
     Ok(())
+}
+
+/// Load C2PA Claim-Signing and optional C2PA TSA trust lists (each auto-detected as PEM or
+/// ETSI TS 119 602 LoTE JSON) into a [`TrustListPool`] after verifying constant-time SHA-256
+/// digest pins against `expected_claim_sha256_hex` and the optional TSA pin.
+///
+/// Both pins and payloads are verified before mutating `pool`, and each verified lowercase
+/// SHA-256 digest is recorded in [`TrustListVerificationMeta::signer_cert_sha256`].
+pub fn load_c2pa_trust_lists_into_pool_pinned(
+    pool: &mut TrustListPool,
+    claim_trust_list: &[u8],
+    expected_claim_sha256_hex: &str,
+    tsa_trust_list: Option<(&[u8], &str)>,
+    verified_at_unix: u64,
+    source_url: Option<String>,
+) -> Result<(), TrustError> {
+    let claim_hash_hex = verify_c2pa_list_sha256_pin(
+        "C2PA claim trust list",
+        claim_trust_list,
+        expected_claim_sha256_hex,
+    )?;
+    let (claim_snap, claim_fmt) = parse_c2pa_auto(claim_trust_list, false)?;
+    let claim_vtl = VerifiedTrustList::from_verified_signature(
+        claim_snap,
+        TrustListVerificationMeta {
+            signature_format: claim_fmt.to_owned(),
+            signer_cert_sha256: Some(claim_hash_hex),
+            verified_at_unix,
+            source_url: source_url.clone(),
+        },
+    )?;
+
+    let tsa_vtl = match tsa_trust_list {
+        Some((tsa_bytes, expected_tsa_sha256_hex)) => {
+            let tsa_hash_hex = verify_c2pa_list_sha256_pin(
+                "C2PA TSA trust list",
+                tsa_bytes,
+                expected_tsa_sha256_hex,
+            )?;
+            let (tsa_snap, tsa_fmt) = parse_c2pa_auto(tsa_bytes, true)?;
+            Some(VerifiedTrustList::from_verified_signature(
+                tsa_snap,
+                TrustListVerificationMeta {
+                    signature_format: tsa_fmt.to_owned(),
+                    signer_cert_sha256: Some(tsa_hash_hex),
+                    verified_at_unix,
+                    source_url,
+                },
+            )?)
+        }
+        None => None,
+    };
+
+    pool.insert_or_update(claim_vtl)?;
+    if let Some(tsa_vtl) = tsa_vtl {
+        pool.insert_or_update(tsa_vtl)?;
+    }
+
+    Ok(())
+}
+
+fn verify_c2pa_list_sha256_pin(
+    label: &str,
+    bytes: &[u8],
+    expected_sha256_hex: &str,
+) -> Result<String, TrustError> {
+    let expected = crate::hash::decode_sha256_hex_pin(expected_sha256_hex).ok_or_else(|| {
+        TrustError::CertificateValidation(format!(
+            "{label} expected SHA-256 pin is invalid (must be 64 hex characters)"
+        ))
+    })?;
+    let actual = crate::hash::sha256_bytes(bytes);
+    if !crate::hash::ct_eq_32(&actual, &expected) {
+        return Err(TrustError::CertificateValidation(format!(
+            "{label} SHA-256 pin mismatch"
+        )));
+    }
+    Ok(crate::hash::encode_sha256_hex(&actual))
 }
 
 fn parse_c2pa_auto(
@@ -575,4 +661,196 @@ fn parse_c2pa_cpl_record_id(cert_der: &[u8]) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash::{base64_encode, sha256_hex};
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn seq(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for item in items {
+            body.extend_from_slice(item);
+        }
+        tlv(0x30, &body)
+    }
+
+    fn minimal_cert_der(serial: u8, cn: &str) -> Vec<u8> {
+        let name = seq(&[tlv(
+            0x31,
+            &seq(&[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0C, cn.as_bytes())]),
+        )]);
+        let sig_alg = seq(&[tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
+        let tbs = seq(&[
+            tlv(0xA0, &tlv(0x02, &[2])),
+            tlv(0x02, &[serial]),
+            sig_alg.clone(),
+            name.clone(),
+            seq(&[tlv(0x17, b"250101000000Z"), tlv(0x17, b"300101000000Z")]),
+            name,
+            seq(&[]),
+        ]);
+        seq(&[tbs, sig_alg, tlv(0x03, &[0x00])])
+    }
+
+    fn fake_pem(serial: u8, cn: &str) -> Vec<u8> {
+        let der = minimal_cert_der(serial, cn);
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64_encode(&der)
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn pinned_loader_accepts_matching_pins_and_records_verified_hashes() {
+        let claim_pem = fake_pem(1, "C2PA Test Claim Root");
+        let tsa_pem = fake_pem(2, "C2PA Test TSA Root");
+        let claim_hash = sha256_hex(&claim_pem);
+        let tsa_hash = sha256_hex(&tsa_pem);
+        let tsa_hash_colon_upper = tsa_hash
+            .to_ascii_uppercase()
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).expect("ascii"))
+            .collect::<Vec<_>>()
+            .join(":");
+
+        let mut pool = TrustListPool::new();
+        load_c2pa_trust_lists_into_pool_pinned(
+            &mut pool,
+            &claim_pem,
+            &claim_hash,
+            Some((&tsa_pem, &tsa_hash_colon_upper)),
+            1_750_000_000,
+            Some(C2PA_TRUST_LIST_PEM_URL.to_owned()),
+        )
+        .expect("matching pins should succeed");
+
+        assert_eq!(pool.lists().len(), 2);
+        assert_eq!(
+            pool.lists()[0]
+                .verification_meta()
+                .signer_cert_sha256
+                .as_deref(),
+            Some(claim_hash.as_str())
+        );
+        assert_eq!(
+            pool.lists()[1]
+                .verification_meta()
+                .signer_cert_sha256
+                .as_deref(),
+            Some(tsa_hash.as_str())
+        );
+    }
+
+    #[test]
+    fn pinned_loader_accepts_matching_json_trust_list_pin() {
+        let json_bytes = serde_json::to_vec(&serde_json::json!({
+            "ListAndSchemeInformation": {
+                "LoTEVersionIdentifier": 1,
+                "LoTESequenceNumber": 1,
+                "LoTEType": "http://c2pa.org/lote/C2PATrustList",
+                "SchemeOperatorName": [{"lang": "en", "value": "C2PA"}],
+                "NextUpdate": "2030-01-01T00:00:00Z"
+            },
+            "TrustedEntitiesList": [{
+                "TrustedEntityInformation": {"TEName": "Pin Test CA"},
+                "TrustedEntityServices": [{
+                    "ServiceInformation": {
+                        "ServiceName": "Claim Signing CA",
+                        "ServiceTypeIdentifier": "http://c2pa.org/svctype/c2pa-claim-signing",
+                        "ServiceStatus": "trusted",
+                        "ServiceDigitalIdentity": {
+                            "X509Certificates": [{"val": base64_encode(&[0x30, 0x03, 0x01])}]
+                        }
+                    }
+                }]
+            }]
+        }))
+        .expect("json");
+        let pin = sha256_hex(&json_bytes);
+        let mut pool = TrustListPool::new();
+        load_c2pa_trust_lists_into_pool_pinned(
+            &mut pool,
+            &json_bytes,
+            &pin,
+            None,
+            1_750_000_000,
+            Some(C2PA_TRUST_LIST_JSON_URL.to_owned()),
+        )
+        .expect("matching JSON pin");
+        assert_eq!(pool.lists().len(), 1);
+        assert_eq!(
+            pool.lists()[0]
+                .verification_meta()
+                .signer_cert_sha256
+                .as_deref(),
+            Some(pin.as_str())
+        );
+    }
+
+    #[test]
+    fn pinned_loader_rejects_mismatched_or_malformed_pins_without_mutating_pool() {
+        let claim_pem = fake_pem(1, "C2PA Test Claim Root");
+        let tsa_pem = fake_pem(2, "C2PA Test TSA Root");
+        let claim_hash = sha256_hex(&claim_pem);
+        let wrong_hash = "0".repeat(64);
+
+        // Claim list pin mismatch
+        let mut pool = TrustListPool::new();
+        assert!(
+            load_c2pa_trust_lists_into_pool_pinned(
+                &mut pool,
+                &claim_pem,
+                &wrong_hash,
+                None,
+                1_750_000_000,
+                None,
+            )
+            .is_err()
+        );
+        assert!(pool.lists().is_empty());
+
+        // Claim pin matches, TSA pin mismatches -> pool must remain untouched
+        assert!(
+            load_c2pa_trust_lists_into_pool_pinned(
+                &mut pool,
+                &claim_pem,
+                &claim_hash,
+                Some((&tsa_pem, &wrong_hash)),
+                1_750_000_000,
+                None,
+            )
+            .is_err()
+        );
+        assert!(pool.lists().is_empty());
+
+        // Malformed pin string
+        assert!(
+            load_c2pa_trust_lists_into_pool_pinned(
+                &mut pool,
+                &claim_pem,
+                "not-a-valid-sha256-pin",
+                None,
+                1_750_000_000,
+                None,
+            )
+            .is_err()
+        );
+        assert!(pool.lists().is_empty());
+    }
 }

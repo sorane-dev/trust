@@ -14,7 +14,7 @@ repository = "https://github.com/sorane-dev/trust"
 readme = "README.md"
 keywords = ["x509", "pki", "eidas", "c2pa", "wasm"]
 categories = ["cryptography", "authentication", "wasm"]
-exclude = [".github/", "crates/"]
+exclude = [".github/", "crates/", "fuzz/", "deny.toml"]
 
 [package.metadata.docs.rs]
 all-features = true
