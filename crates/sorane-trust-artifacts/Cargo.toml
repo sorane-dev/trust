@@ -22,7 +22,7 @@ age = ["dep:base64", "dep:ed25519-dalek", "dep:hkdf", "dep:hmac", "dep:ml-kem", 
 openpgp-sym = ["dep:aes-gcm", "dep:base64", "dep:hkdf", "dep:sha2"]
 
 [dependencies]
-sorane-trust = { version = "0.2.2", path = "../..", default-features = false }
+sorane-trust = { version = "0.2.1", path = "../..", default-features = false }
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"], optional = true }
 base64 = { version = "0.22", optional = true }
 ed25519-dalek = { version = "2.2", default-features = false, optional = true }
