@@ -38,6 +38,7 @@ jobs:
         with:
           shared-key: "release-trust"
           cache-on-failure: false
+          lookup-only: true
 
       - name: Verify and build workspace release targets
         run: |
@@ -46,11 +47,13 @@ jobs:
 
       - name: Package deterministic release archive
         shell: bash
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail
           SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
           export SOURCE_DATE_EPOCH
-          tag="${{ inputs.release_tag || github.ref_name }}"
+          tag="$RELEASE_TAG_INPUT"
           mkdir -p release-dist
           git archive --format=tar.gz --prefix="sorane-trust-${tag}/" -o "release-dist/sorane-trust-${tag}-src.tar.gz" HEAD
           cargo metadata --locked --format-version 1 > release-dist/cargo-metadata.json
@@ -77,4 +80,6 @@ jobs:
       release_tag: ${{ inputs.release_tag }}
       tooling_ref: d6172242cbe119857993127f127ffa1534b40f1e
       upload_release: ${{ github.ref_type == 'tag' || inputs.release_tag != '' }}
-    secrets: inherit
+    secrets:
+      RELEASE_PQC_SIGNING_KEY_JSON: ${{ secrets.RELEASE_PQC_SIGNING_KEY_JSON }}
+      RELEASE_PQC_BACKUP_KEY_JSON: ${{ secrets.RELEASE_PQC_BACKUP_KEY_JSON }}

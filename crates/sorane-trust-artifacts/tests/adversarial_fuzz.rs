@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Deterministic adversarial fuzz-regression tests for `sorane-trust-artifacts`.
 
+#![cfg(feature = "age")]
+
 use sorane_trust_artifacts::age_crypto::{
     decrypt_age, inspect_age_header, is_age_encrypted, parse_age_recipient,
 };
