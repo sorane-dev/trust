@@ -5,6 +5,24 @@ All notable changes to `sorane-trust` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-31
+
+### Security & Fixed
+
+- **CMS, PKI, COSE, JAdES, LOTL & Artifact Hardening (PR #11, #13)**
+  - Bound preserved `raw_signed_attrs` strictly to each `SignerInfo` signature with canonical `Attributes` multiset equality to prevent cross-`SignerInfo` CMS signature forgery.
+  - Verified embedded CRL signatures (and `crlSign` KeyUsage) against the leaf's issuing certificate before trusting `thisUpdate`, replaced blind `0x18` OCSP scanning with structural RFC 6960 parsing, and rejected future revocation timestamps.
+  - Hardened `COSE_Sign1` (protected-only `alg`, conflicting `33`/`"x5chain"` rejection, removed raw-payload `sigTst` fallback, RFC 9052 `crit` validation) and `JAdES` `crit` enforcement.
+  - Enforced `signer_cert_sha256` binding and LOTL `tsl_type` checks in `verify_lotl_pivot_chain`, prevented `Some(n) -> None` rollback in `TrustListPool`, and normalized pool keys.
+  - Hardened CAdES `BaselineT` / `BaselineLt` / `BaselineLta` classification to require verified TSA trust, structurally valid LTV artifacts, and cryptographically verified `archive-time-stamp-v3`/`v2` tokens.
+  - Passed signer RSA modulus bit length and signature algorithms to `CryptoPolicy` in `evaluate_eidas_signature`, tightened `decode_standard_base64`, bounded LoTE X.509 extraction with `HashSet` deduplication, and fixed minimal `0x83` 3-byte DER length encoding.
+  - In `sorane-trust-artifacts` `0.1.1`: sanitized Rekor `logIndex` / proof hash counts in Mermaid graphs, fixed 32-bit `wasm32` integer overflow panics in SSH/OpenPGP parsers, bounded binary OpenPGP / `age` inputs, and sanitized OpenPGP literal-data filenames.
+
+### Added
+
+- Added `load_c2pa_trust_lists_into_pool_pinned` (constant-time SHA-256 trust-list pinning) and `is_safe_http_url` (with AIA/CDP/PDS/LoTE URI filtering).
+- Added `deny.toml`, CI `security-gates` (`actionlint`, `cargo-deny`, `cargo-audit`), CodeQL, Dependabot, and standalone `fuzz/` targets.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added
@@ -51,6 +69,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial standalone extraction of `sorane-trust` (ADR-001): clean-room, `#![forbid(unsafe_code)]`, Sans-IO X.509 DER metadata parser, offline `certval` PKI & revocation validation, CMS `SignedData` verification & two-phase detached CMS signing, RFC 3161 timestamp request builder & verifier, zero-upload LTV evidence bundles, and bundled Japanese public-document CA trust anchors (`GPKI`, `LGPKI`, `MOJ CRCA`, `JPKI`) with full `wasm32-unknown-unknown` support.
 
+[0.2.2]: https://github.com/sorane-dev/trust/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/sorane-dev/trust/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/sorane-dev/trust/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sorane-dev/trust/releases/tag/v0.1.0
