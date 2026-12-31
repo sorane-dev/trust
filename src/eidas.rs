@@ -577,7 +577,84 @@ pub struct CryptoSuitability {
     pub reason: Option<String>,
 }
 
+/// Default crypto-agility profile identifier aligned with `SORANE-SEC-GL` Appendix B.
+pub const PROFILE_PQC_HYBRID_2026_12: &str = "pqc-hybrid-2026.12";
+/// Target migration sunset for quantum-vulnerable classical KEM / key-agreement (`2031-12-31T23:59:59Z`).
+pub const KEM_SUNSET_UNIX: u64 = 1_956_527_999;
+/// Target migration sunset for quantum-vulnerable classical signatures (`2035-12-31T23:59:59Z`).
+pub const SIGNATURE_SUNSET_UNIX: u64 = 2_082_758_399;
+
+/// Named cryptographic agility profile binding policy thresholds, sunset dates,
+/// and approved post-quantum / hybrid algorithm sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CryptoProfile {
+    pub id: &'static str,
+    pub policy: CryptoPolicy,
+    pub kem_sunset_date: &'static str,
+    pub signature_sunset_date: &'static str,
+    pub allowed_pqc_signatures: &'static [&'static str],
+    pub allowed_hybrid_kems: &'static [&'static str],
+}
+
+impl CryptoProfile {
+    /// Strict Sorane hybrid/PQC agility profile (`pqc-hybrid-2026.12`).
+    pub const fn pqc_hybrid_2026_12() -> Self {
+        Self {
+            id: PROFILE_PQC_HYBRID_2026_12,
+            policy: CryptoPolicy::pqc_hybrid_2026_12(),
+            kem_sunset_date: "2031-12-31",
+            signature_sunset_date: "2035-12-31",
+            allowed_pqc_signatures: &[
+                "ML-DSA-44",
+                "ML-DSA-65",
+                "ML-DSA-87",
+                "SLH-DSA-SHA2-128f",
+                "SLH-DSA-SHAKE-128f",
+                "SLH-DSA-SHA2-256f",
+                "SLH-DSA-SHAKE-256f",
+            ],
+            allowed_hybrid_kems: &["X-Wing", "ML-KEM-1024"],
+        }
+    }
+
+    /// Legacy eIDAS / ETSI TS 119 312 baseline compatibility profile.
+    pub const fn legacy_eidas() -> Self {
+        Self {
+            id: "eidas-ts-119-312",
+            policy: CryptoPolicy {
+                min_rsa_bits: 2048,
+                rsa_3072_cutoff_unix: Some(1_924_992_000),
+                forbid_legacy_hashes: true,
+                allow_pqc_algorithms: true,
+            },
+            kem_sunset_date: "2031-12-31",
+            signature_sunset_date: "2035-12-31",
+            allowed_pqc_signatures: &[
+                "ML-DSA-44",
+                "ML-DSA-65",
+                "ML-DSA-87",
+                "SLH-DSA-SHA2-128f",
+                "SLH-DSA-SHAKE-128f",
+                "SLH-DSA-SHA2-256f",
+                "SLH-DSA-SHAKE-256f",
+            ],
+            allowed_hybrid_kems: &["X-Wing", "ML-KEM-1024"],
+        }
+    }
+}
+
 impl CryptoPolicy {
+    /// Strict crypto-agility policy enforcing RSA-3072 minimum, rejecting legacy
+    /// weak hashes, and permitting FIPS 204/205 & hybrid KEM algorithms.
+    pub const fn pqc_hybrid_2026_12() -> Self {
+        Self {
+            min_rsa_bits: 3072,
+            rsa_3072_cutoff_unix: Some(1_924_992_000), // 2031-01-01T00:00:00Z
+            forbid_legacy_hashes: true,
+            allow_pqc_algorithms: true,
+        }
+    }
+
     /// Evaluate a digest or signature algorithm name/OID (and optional RSA bit length)
     /// at `evaluation_time_unix`.
     pub fn check_algorithm(
@@ -622,6 +699,9 @@ impl CryptoPolicy {
         let is_pqc = norm.contains("ml-dsa")
             || norm.contains("mldsa")
             || norm.contains("slh-dsa")
+            || norm.contains("ml-kem")
+            || norm.contains("x-wing")
+            || norm.contains("xwing")
             || norm.starts_with("2.16.840.1.101.3.4.3.17")
             || norm.starts_with("2.16.840.1.101.3.4.3.18")
             || norm.starts_with("2.16.840.1.101.3.4.3.19")

@@ -664,10 +664,38 @@ pub enum JadesAlgorithm {
     Es384,
     /// ECDSA using P-521 and SHA-512 (`ES512`).
     Es512,
+    /// ML-DSA-44 (`FIPS 204`).
+    MlDsa44,
+    /// ML-DSA-65 (`FIPS 204`).
+    MlDsa65,
+    /// ML-DSA-87 (`FIPS 204`).
+    MlDsa87,
+    /// SLH-DSA-SHA2-128f (`FIPS 205`).
+    SlhDsaSha2_128f,
+    /// SLH-DSA-SHAKE-128f (`FIPS 205`).
+    SlhDsaShake128f,
+    /// SLH-DSA-SHA2-256f (`FIPS 205`).
+    SlhDsaSha2_256f,
+    /// SLH-DSA-SHAKE-256f (`FIPS 205`).
+    SlhDsaShake256f,
+}
+
+/// Returns `true` when `alg` names a supported FIPS 204/205 post-quantum JAdES algorithm.
+pub fn is_pqc_jades_alg(alg: &str) -> bool {
+    matches!(
+        alg,
+        "ML-DSA-44"
+            | "ML-DSA-65"
+            | "ML-DSA-87"
+            | "SLH-DSA-SHA2-128f"
+            | "SLH-DSA-SHAKE-128f"
+            | "SLH-DSA-SHA2-256f"
+            | "SLH-DSA-SHAKE-256f"
+    )
 }
 
 impl JadesAlgorithm {
-    /// Return the standard RFC 7518 `alg` header string.
+    /// Return the standard RFC 7518 / PQC `alg` header string.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Rs256 => "RS256",
@@ -679,10 +707,17 @@ impl JadesAlgorithm {
             Self::Es256 => "ES256",
             Self::Es384 => "ES384",
             Self::Es512 => "ES512",
+            Self::MlDsa44 => "ML-DSA-44",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::MlDsa87 => "ML-DSA-87",
+            Self::SlhDsaSha2_128f => "SLH-DSA-SHA2-128f",
+            Self::SlhDsaShake128f => "SLH-DSA-SHAKE-128f",
+            Self::SlhDsaSha2_256f => "SLH-DSA-SHA2-256f",
+            Self::SlhDsaShake256f => "SLH-DSA-SHAKE-256f",
         }
     }
 
-    /// Parse a standard RFC 7518 `alg` header string.
+    /// Parse a standard RFC 7518 / PQC `alg` header string.
     pub fn from_alg_str(alg: &str) -> Option<Self> {
         match alg {
             "RS256" => Some(Self::Rs256),
@@ -694,12 +729,33 @@ impl JadesAlgorithm {
             "ES256" => Some(Self::Es256),
             "ES384" => Some(Self::Es384),
             "ES512" => Some(Self::Es512),
+            "ML-DSA-44" => Some(Self::MlDsa44),
+            "ML-DSA-65" => Some(Self::MlDsa65),
+            "ML-DSA-87" => Some(Self::MlDsa87),
+            "SLH-DSA-SHA2-128f" => Some(Self::SlhDsaSha2_128f),
+            "SLH-DSA-SHAKE-128f" => Some(Self::SlhDsaShake128f),
+            "SLH-DSA-SHA2-256f" => Some(Self::SlhDsaSha2_256f),
+            "SLH-DSA-SHAKE-256f" => Some(Self::SlhDsaShake256f),
             _ => None,
         }
     }
 
+    /// Returns `true` for NIST FIPS 204/205 post-quantum signature algorithms.
+    pub const fn is_pqc(self) -> bool {
+        matches!(
+            self,
+            Self::MlDsa44
+                | Self::MlDsa65
+                | Self::MlDsa87
+                | Self::SlhDsaSha2_128f
+                | Self::SlhDsaShake128f
+                | Self::SlhDsaSha2_256f
+                | Self::SlhDsaShake256f
+        )
+    }
+
     /// Return the IEEE P1363 ECDSA coordinate byte length (`32`, `48`, or `66`) for ECDSA
-    /// algorithms, or `None` for RSA algorithms.
+    /// algorithms, or `None` for RSA / PQC algorithms.
     pub const fn ecdsa_coord_len(self) -> Option<usize> {
         match self {
             Self::Es256 => Some(32),

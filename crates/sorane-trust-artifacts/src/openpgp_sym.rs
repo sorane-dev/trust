@@ -5,6 +5,7 @@
 //! and HKDF-SHA256) with caller-injected randomness and full `wasm32-unknown-unknown` support.
 
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::openpgp_armor::{
     MAX_ARMOR_BYTES, decode_ascii_armor, encode_ascii_armor, inspect_openpgp_message,
@@ -15,8 +16,96 @@ const CIPHER_AES256: u8 = 9;
 const AEAD_GCM: u8 = 3;
 const HASH_SHA256: u8 = 8;
 const S2K_ITERATED_SALTED: u8 = 3;
+/// RFC 9580 §3.7.2.4 Argon2 S2K specifier type.
+const S2K_ARGON2: u8 = 4;
 /// Default RFC 4880/9580 S2K coded count `0xE0` -> `(16 + 0) << (0 + 6 + 14) = 16 MiB` of SHA-256 work.
 const DEFAULT_S2K_CODED_COUNT: u8 = 0xE0;
+/// Maximum Argon2 memory exponent accepted during decryption (`2^18 KiB = 256 MiB`) to bound Wasm/host RAM.
+const MAX_ARGON2_MEMORY_EXP: u8 = 18;
+const MIN_ARGON2_MEMORY_EXP: u8 = 3;
+const MAX_ARGON2_PASSES: u8 = 32;
+const MAX_ARGON2_PARALLELISM: u8 = 16;
+
+/// RFC 9580 §3.7.2.4 Argon2id S2K cost parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Argon2S2kParams {
+    /// Iteration count (`t`, 1..=32).
+    pub passes: u8,
+    /// Parallelism factor (`p`, 1..=16).
+    pub parallelism: u8,
+    /// Memory exponent (`m_exp`, memory = `2^m_exp` KiB, 3..=18).
+    pub memory_exp: u8,
+}
+
+impl Default for Argon2S2kParams {
+    fn default() -> Self {
+        Self {
+            passes: 3,
+            parallelism: 4,
+            memory_exp: 16, // 64 MiB
+        }
+    }
+}
+
+/// Password-derivation profile for OpenPGP v6 SKESK encryption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenPgpS2kProfile {
+    /// RFC 9580 §3.7.2.4 memory-hard Argon2id (recommended default).
+    Argon2id(Argon2S2kParams),
+    /// Legacy RFC 4880/9580 Iterated and Salted SHA-256 S2K (Type 3).
+    LegacyIteratedSaltedSha256,
+}
+
+impl Default for OpenPgpS2kProfile {
+    fn default() -> Self {
+        Self::Argon2id(Argon2S2kParams::default())
+    }
+}
+
+/// Derive a 32-byte key from `password` and 16-byte `salt` using RFC 9580 Argon2id.
+fn s2k_argon2id(
+    password: &str,
+    salt: &[u8; 16],
+    params: Argon2S2kParams,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    if !(1..=MAX_ARGON2_PASSES).contains(&params.passes) {
+        return Err(format!(
+            "Argon2 passes {} out of safe bounds (1..={MAX_ARGON2_PASSES})",
+            params.passes
+        ));
+    }
+    if !(1..=MAX_ARGON2_PARALLELISM).contains(&params.parallelism) {
+        return Err(format!(
+            "Argon2 parallelism {} out of safe bounds (1..={MAX_ARGON2_PARALLELISM})",
+            params.parallelism
+        ));
+    }
+    if !(MIN_ARGON2_MEMORY_EXP..=MAX_ARGON2_MEMORY_EXP).contains(&params.memory_exp) {
+        return Err(format!(
+            "Argon2 memory exponent {} out of safe bounds ({MIN_ARGON2_MEMORY_EXP}..={MAX_ARGON2_MEMORY_EXP})",
+            params.memory_exp
+        ));
+    }
+    let m_cost_kib = 1u32 << params.memory_exp;
+    let argon_params = argon2::Params::new(
+        m_cost_kib,
+        u32::from(params.passes),
+        u32::from(params.parallelism),
+        Some(32),
+    )
+    .map_err(|e| format!("invalid Argon2id parameters: {e}"))?;
+    let hasher = argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        argon_params,
+    );
+    let mut blocks = zeroize::Zeroizing::new(vec![argon2::Block::new(); m_cost_kib as usize]);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hasher
+        .hash_password_into_with_memory(password.as_bytes(), salt, &mut *out, blocks.as_mut_slice())
+        .map_err(|e| format!("Argon2id S2K failed: {e}"))?;
+    Ok(out)
+}
 /// SEIPD v2 chunk size exponent `10` -> `1 << (10 + 6) = 65536` bytes (64 KiB).
 const SEIPD_V2_CHUNK_EXP: u8 = 10;
 const SEIPD_V2_CHUNK_SIZE: usize = 1usize << (SEIPD_V2_CHUNK_EXP as usize + 6);
@@ -29,8 +118,12 @@ fn decode_s2k_count(c: u8) -> usize {
 }
 
 /// RFC 4880 §3.7.1.3 Iterated and Salted S2K using SHA-256 (32-byte key output).
-fn s2k_iterated_salted_sha256(password: &str, salt: &[u8; 8], coded_count: u8) -> [u8; 32] {
-    let mut combined = Vec::with_capacity(8 + password.len());
+fn s2k_iterated_salted_sha256(
+    password: &str,
+    salt: &[u8; 8],
+    coded_count: u8,
+) -> Zeroizing<[u8; 32]> {
+    let mut combined = Zeroizing::new(Vec::with_capacity(8 + password.len()));
     combined.extend_from_slice(salt);
     combined.extend_from_slice(password.as_bytes());
     let target = decode_s2k_count(coded_count).max(combined.len());
@@ -40,7 +133,7 @@ fn s2k_iterated_salted_sha256(password: &str, salt: &[u8; 8], coded_count: u8) -
     while fed < target {
         let remaining = target - fed;
         if remaining >= combined.len() {
-            hasher.update(&combined);
+            hasher.update(&*combined);
             fed += combined.len();
         } else {
             hasher.update(&combined[..remaining]);
@@ -48,7 +141,7 @@ fn s2k_iterated_salted_sha256(password: &str, salt: &[u8; 8], coded_count: u8) -
         }
     }
     let digest = hasher.finalize();
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     out.copy_from_slice(&digest);
     out
 }
@@ -217,7 +310,8 @@ pub fn password_envelope_version(bytes: &[u8]) -> Option<u8> {
     (summary.seipd_version == Some(2)).then_some(2)
 }
 
-/// Encrypt `plaintext` using RFC 9580 OpenPGP v6 SKESK + v2 SEIPD (AES-256-GCM AEAD).
+/// Encrypt `plaintext` using RFC 9580 OpenPGP v6 SKESK + v2 SEIPD (AES-256-GCM AEAD)
+/// with the default [`OpenPgpS2kProfile::Argon2id`] key-derivation profile.
 pub fn encrypt_openpgp_v6_password(
     plaintext: &[u8],
     password: &str,
@@ -226,29 +320,67 @@ pub fn encrypt_openpgp_v6_password(
     armored: bool,
     random: &mut dyn FnMut(&mut [u8]),
 ) -> Result<Vec<u8>, String> {
+    encrypt_openpgp_v6_password_with_profile(
+        plaintext,
+        password,
+        filename,
+        created_unix,
+        armored,
+        OpenPgpS2kProfile::default(),
+        random,
+    )
+}
+
+/// Encrypt `plaintext` using RFC 9580 OpenPGP v6 SKESK + v2 SEIPD (AES-256-GCM AEAD)
+/// with an explicit [`OpenPgpS2kProfile`].
+pub fn encrypt_openpgp_v6_password_with_profile(
+    plaintext: &[u8],
+    password: &str,
+    filename: &str,
+    created_unix: u32,
+    armored: bool,
+    profile: OpenPgpS2kProfile,
+    random: &mut dyn FnMut(&mut [u8]),
+) -> Result<Vec<u8>, String> {
     if password.is_empty() {
         return Err("OpenPGP password must not be empty".to_string());
     }
-    let mut s2k_salt = [0u8; 8];
     let mut skesk_iv = [0u8; 12];
-    let mut session_key = [0u8; 32];
+    let mut session_key = Zeroizing::new([0u8; 32]);
     let mut seipd_salt = [0u8; 32];
-    random(&mut s2k_salt);
+    let (s2k_key, s2k_field) = match profile {
+        OpenPgpS2kProfile::Argon2id(params) => {
+            let mut argon_salt = [0u8; 16];
+            random(&mut argon_salt);
+            let key = s2k_argon2id(password, &argon_salt, params)?;
+            let mut field = Vec::with_capacity(20);
+            field.push(S2K_ARGON2);
+            field.extend_from_slice(&argon_salt);
+            field.push(params.passes);
+            field.push(params.parallelism);
+            field.push(params.memory_exp);
+            (key, field)
+        }
+        OpenPgpS2kProfile::LegacyIteratedSaltedSha256 => {
+            let mut s2k_salt = [0u8; 8];
+            random(&mut s2k_salt);
+            let key = s2k_iterated_salted_sha256(password, &s2k_salt, DEFAULT_S2K_CODED_COUNT);
+            let mut field = Vec::with_capacity(11);
+            field.push(S2K_ITERATED_SALTED);
+            field.push(HASH_SHA256);
+            field.extend_from_slice(&s2k_salt);
+            field.push(DEFAULT_S2K_CODED_COUNT);
+            (key, field)
+        }
+    };
     random(&mut skesk_iv);
-    random(&mut session_key);
+    random(&mut *session_key);
     random(&mut seipd_salt);
 
-    let s2k_key = s2k_iterated_salted_sha256(password, &s2k_salt, DEFAULT_S2K_CODED_COUNT);
     let skesk_aad = [0xC3u8, 6, CIPHER_AES256, AEAD_GCM];
-    let mut kek = [0u8; 32];
-    hkdf_sha256(&s2k_key, b"", &skesk_aad, &mut kek)?;
-    let enc_sk = aes256_gcm_seal(&kek, skesk_iv, &skesk_aad, &session_key)?;
-
-    let mut s2k_field = Vec::with_capacity(11);
-    s2k_field.push(S2K_ITERATED_SALTED);
-    s2k_field.push(HASH_SHA256);
-    s2k_field.extend_from_slice(&s2k_salt);
-    s2k_field.push(DEFAULT_S2K_CODED_COUNT);
+    let mut kek = Zeroizing::new([0u8; 32]);
+    hkdf_sha256(&*s2k_key, b"", &skesk_aad, &mut *kek)?;
+    let enc_sk = aes256_gcm_seal(&kek, skesk_iv, &skesk_aad, &*session_key)?;
 
     let mut skesk_body =
         Vec::with_capacity(4 + 1 + s2k_field.len() + skesk_iv.len() + enc_sk.len());
@@ -261,11 +393,11 @@ pub fn encrypt_openpgp_v6_password(
     skesk_body.extend_from_slice(&skesk_iv);
     skesk_body.extend_from_slice(&enc_sk);
 
-    let inner = wrap_literal_data_packet(plaintext, filename, created_unix);
+    let inner = Zeroizing::new(wrap_literal_data_packet(plaintext, filename, created_unix));
     let seipd_info = [0xD2u8, 2, CIPHER_AES256, AEAD_GCM, SEIPD_V2_CHUNK_EXP];
-    let mut okm = [0u8; 32 + 12];
-    hkdf_sha256(&session_key, &seipd_salt, &seipd_info, &mut okm)?;
-    let mut msg_key = [0u8; 32];
+    let mut okm = Zeroizing::new([0u8; 32 + 12]);
+    hkdf_sha256(&*session_key, &seipd_salt, &seipd_info, &mut *okm)?;
+    let mut msg_key = Zeroizing::new([0u8; 32]);
     let mut base_nonce = [0u8; 12];
     msg_key.copy_from_slice(&okm[0..32]);
     base_nonce.copy_from_slice(&okm[32..44]);
@@ -350,24 +482,48 @@ pub fn decrypt_openpgp_v6_password(
         return Err("truncated OpenPGP v6 SKESK packet".to_string());
     }
     let s2k = &skesk.body[5..5 + s2k_len];
-    if s2k.len() < 11 || s2k[0] != S2K_ITERATED_SALTED || s2k[1] != HASH_SHA256 {
-        return Err(
-            "unsupported OpenPGP S2K specifier (expected Iterated+Salted SHA-256)".to_string(),
-        );
-    }
-    let mut s2k_salt = [0u8; 8];
-    s2k_salt.copy_from_slice(&s2k[2..10]);
-    let coded_count = s2k[10];
+    let s2k_key = match s2k.first().copied() {
+        Some(S2K_ARGON2) => {
+            if s2k.len() != 20 {
+                return Err("invalid RFC 9580 Argon2 S2K specifier length".to_string());
+            }
+            let mut argon_salt = [0u8; 16];
+            argon_salt.copy_from_slice(&s2k[1..17]);
+            let params = Argon2S2kParams {
+                passes: s2k[17],
+                parallelism: s2k[18],
+                memory_exp: s2k[19],
+            };
+            s2k_argon2id(password, &argon_salt, params)?
+        }
+        Some(S2K_ITERATED_SALTED) => {
+            if s2k.len() < 11 || s2k[1] != HASH_SHA256 {
+                return Err(
+                    "unsupported OpenPGP S2K specifier (expected Iterated+Salted SHA-256)"
+                        .to_string(),
+                );
+            }
+            let mut s2k_salt = [0u8; 8];
+            s2k_salt.copy_from_slice(&s2k[2..10]);
+            let coded_count = s2k[10];
+            s2k_iterated_salted_sha256(password, &s2k_salt, coded_count)
+        }
+        _ => {
+            return Err(
+                "unsupported OpenPGP S2K specifier (expected Argon2id or Iterated+Salted SHA-256)"
+                    .to_string(),
+            );
+        }
+    };
     let iv_start = 5 + s2k_len;
     let mut skesk_iv = [0u8; 12];
     skesk_iv.copy_from_slice(&skesk.body[iv_start..iv_start + 12]);
     let enc_sk = &skesk.body[2 + count..];
 
-    let s2k_key = s2k_iterated_salted_sha256(password, &s2k_salt, coded_count);
     let skesk_aad = [0xC3u8, 6, cipher, aead];
-    let mut kek = [0u8; 32];
-    hkdf_sha256(&s2k_key, b"", &skesk_aad, &mut kek)?;
-    let session_key_vec = aes256_gcm_open(&kek, skesk_iv, &skesk_aad, enc_sk)?;
+    let mut kek = Zeroizing::new([0u8; 32]);
+    hkdf_sha256(&*s2k_key, b"", &skesk_aad, &mut *kek)?;
+    let session_key_vec = Zeroizing::new(aes256_gcm_open(&kek, skesk_iv, &skesk_aad, enc_sk)?);
     if session_key_vec.len() != 32 {
         return Err("invalid decrypted OpenPGP session key length".to_string());
     }
@@ -384,9 +540,9 @@ pub fn decrypt_openpgp_v6_password(
     let chunk_size = 1usize << (chunk_exp as usize + 6);
     let seipd_salt = &seipd.body[4..36];
     let seipd_info = [0xD2u8, 2, seipd_cipher, seipd_aead, chunk_exp];
-    let mut okm = [0u8; 44];
-    hkdf_sha256(&session_key_vec, seipd_salt, &seipd_info, &mut okm)?;
-    let mut msg_key = [0u8; 32];
+    let mut okm = Zeroizing::new([0u8; 44]);
+    hkdf_sha256(&session_key_vec, seipd_salt, &seipd_info, &mut *okm)?;
+    let mut msg_key = Zeroizing::new([0u8; 32]);
     let mut base_nonce = [0u8; 12];
     msg_key.copy_from_slice(&okm[0..32]);
     base_nonce.copy_from_slice(&okm[32..44]);
@@ -394,7 +550,7 @@ pub fn decrypt_openpgp_v6_password(
     let ct_and_final = &seipd.body[36..];
     let (ct_body, final_tag) = ct_and_final.split_at(ct_and_final.len() - GCM_TAG_LEN);
     let ct_chunk_len = chunk_size + GCM_TAG_LEN;
-    let mut inner = Vec::with_capacity(ct_body.len());
+    let mut inner = Zeroizing::new(Vec::with_capacity(ct_body.len()));
     let mut chunk_idx = 0u64;
     for chunk in ct_body.chunks(ct_chunk_len) {
         if chunk.len() < GCM_TAG_LEN {
@@ -444,24 +600,38 @@ mod tests {
         let mut rng = lcg_random(0x9580_6666);
         let pw = "Sorane-Test-Passphrase-9580-v6-AEAD!";
         let md = b"---\nsensitivity: Confidential\n---\n\n# Secret Roadmap\n";
+        let fast_argon2 = OpenPgpS2kProfile::Argon2id(Argon2S2kParams {
+            passes: 2,
+            parallelism: 2,
+            memory_exp: 10, // 1 MiB for fast unit test
+        });
 
-        for armored in [false, true] {
-            let ct =
-                encrypt_openpgp_v6_password(md, pw, "roadmap.md", 1_700_000_000, armored, &mut rng)
-                    .unwrap();
-            assert!(is_openpgp_encrypted(&ct));
-            assert_eq!(password_envelope_version(&ct), Some(2));
+        for profile in [fast_argon2, OpenPgpS2kProfile::LegacyIteratedSaltedSha256] {
+            for armored in [false, true] {
+                let ct = encrypt_openpgp_v6_password_with_profile(
+                    md,
+                    pw,
+                    "roadmap.md",
+                    1_700_000_000,
+                    armored,
+                    profile,
+                    &mut rng,
+                )
+                .unwrap();
+                assert!(is_openpgp_encrypted(&ct));
+                assert_eq!(password_envelope_version(&ct), Some(2));
 
-            let summary = inspect_openpgp_message(&ct).unwrap();
-            assert!(summary.has_skesk_password);
-            assert_eq!(summary.seipd_version, Some(2));
-            assert_eq!(summary.seipd_cipher.as_deref(), Some("AES-256"));
+                let summary = inspect_openpgp_message(&ct).unwrap();
+                assert!(summary.has_skesk_password);
+                assert_eq!(summary.seipd_version, Some(2));
+                assert_eq!(summary.seipd_cipher.as_deref(), Some("AES-256"));
 
-            let (pt, fname) = decrypt_openpgp_v6_password(&ct, pw).unwrap();
-            assert_eq!(pt, md);
-            assert_eq!(fname.as_deref(), Some("roadmap.md"));
+                let (pt, fname) = decrypt_openpgp_v6_password(&ct, pw).unwrap();
+                assert_eq!(pt, md);
+                assert_eq!(fname.as_deref(), Some("roadmap.md"));
 
-            assert!(decrypt_openpgp_v6_password(&ct, "wrong-password").is_err());
+                assert!(decrypt_openpgp_v6_password(&ct, "wrong-password").is_err());
+            }
         }
     }
 

@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Release (SLSA L3 & PQC)
+
+on:
+  push:
+    tags: ["v*", "sorane-trust-artifacts-v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional tag name to publish (leave blank for dry-run provenance check)
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build sorane-trust release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "release-trust"
+          cache-on-failure: false
+
+      - name: Verify and build workspace release targets
+        run: |
+          cargo build --locked --release --workspace
+          cargo test --locked --workspace
+
+      - name: Package deterministic release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          tag="${{ inputs.release_tag || github.ref_name }}"
+          mkdir -p release-dist
+          git archive --format=tar.gz --prefix="sorane-trust-${tag}/" -o "release-dist/sorane-trust-${tag}-src.tar.gz" HEAD
+          cargo metadata --locked --format-version 1 > release-dist/cargo-metadata.json
+
+      - name: Upload release artifacts for isolated SLSA L3 observer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts
+          path: release-dist/
+          if-no-files-found: error
+
+  slsa-pqc-release:
+    needs: [build]
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    uses: sorane-dev/sorane/.github/workflows/reusable-slsa-pqc-release.yml@d6172242cbe119857993127f127ffa1534b40f1e
+    with:
+      artifact_name: release-artifacts
+      watch_jobs: Build sorane-trust release artifacts
+      signing_tier: l0-core
+      release_tag: ${{ inputs.release_tag }}
+      tooling_ref: d6172242cbe119857993127f127ffa1534b40f1e
+      upload_release: ${{ github.ref_type == 'tag' || inputs.release_tag != '' }}
+    secrets: inherit
