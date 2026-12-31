@@ -7,7 +7,8 @@
 use sha2::{Digest, Sha256};
 
 use crate::openpgp_armor::{
-    decode_ascii_armor, encode_ascii_armor, inspect_openpgp_message, parse_openpgp_packets,
+    MAX_ARMOR_BYTES, decode_ascii_armor, encode_ascii_armor, inspect_openpgp_message,
+    parse_openpgp_packets,
 };
 
 const CIPHER_AES256: u8 = 9;
@@ -131,6 +132,23 @@ fn wrap_literal_data_packet(plaintext: &[u8], filename: &str, created_unix: u32)
     pkt
 }
 
+fn sanitize_openpgp_filename(raw: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(raw).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn unwrap_literal_data_packet(inner: &[u8]) -> Result<(Vec<u8>, Option<String>), String> {
     let packets = parse_openpgp_packets(inner)?;
     let lit = packets
@@ -141,15 +159,22 @@ fn unwrap_literal_data_packet(inner: &[u8]) -> Result<(Vec<u8>, Option<String>),
         return Err("truncated OpenPGP Literal Data packet".to_string());
     }
     let fname_len = lit.body[1] as usize;
-    let data_start = 2 + fname_len + 4;
-    if data_start > lit.body.len() {
-        return Err("invalid filename length in OpenPGP Literal Data packet".to_string());
-    }
-    let fname = std::str::from_utf8(&lit.body[2..2 + fname_len])
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    Ok((lit.body[data_start..].to_vec(), fname))
+    let fname_end = 2usize
+        .checked_add(fname_len)
+        .ok_or_else(|| "invalid filename length in OpenPGP Literal Data packet".to_string())?;
+    let data_start = fname_end
+        .checked_add(4)
+        .ok_or_else(|| "invalid filename length in OpenPGP Literal Data packet".to_string())?;
+    let fname_bytes = lit
+        .body
+        .get(2..fname_end)
+        .ok_or_else(|| "invalid filename length in OpenPGP Literal Data packet".to_string())?;
+    let payload = lit
+        .body
+        .get(data_start..)
+        .ok_or_else(|| "invalid filename length in OpenPGP Literal Data packet".to_string())?;
+    let fname = sanitize_openpgp_filename(fname_bytes);
+    Ok((payload.to_vec(), fname))
 }
 
 fn has_openpgp_encrypted_prefix(bytes: &[u8]) -> bool {
@@ -286,6 +311,9 @@ pub fn decrypt_openpgp_v6_password(
     input: &[u8],
     password: &str,
 ) -> Result<(Vec<u8>, Option<String>), String> {
+    if input.len() > MAX_ARMOR_BYTES {
+        return Err("OpenPGP encrypted input exceeds size limit".to_string());
+    }
     let raw = if let Ok(armor) = decode_ascii_armor(input) {
         armor.body
     } else {
@@ -461,5 +489,36 @@ mod tests {
 
         assert!(!is_openpgp_encrypted(b"plain text file"));
         assert!(!is_openpgp_encrypted(b""));
+    }
+
+    #[test]
+    fn openpgp_sanitizes_traversal_filenames_and_enforces_size_limit() {
+        let mut rng = lcg_random(0x9580_8888);
+        for evil in [
+            "../../etc/passwd",
+            "/etc/shadow",
+            "..\\windows\\system32\\cmd.exe",
+            "bad\0name.txt",
+            "line\nbreak.txt",
+            ".",
+            "..",
+            "C:secret.txt",
+        ] {
+            let ct = encrypt_openpgp_v6_password(
+                b"payload",
+                "passphrase",
+                evil,
+                1_700_000_002,
+                false,
+                &mut rng,
+            )
+            .unwrap();
+            let (pt, fname) = decrypt_openpgp_v6_password(&ct, "passphrase").unwrap();
+            assert_eq!(pt, b"payload");
+            assert_eq!(fname, None, "filename {evil:?} should have been rejected");
+        }
+
+        let oversized = vec![0xC3u8; MAX_ARMOR_BYTES + 1];
+        assert!(decrypt_openpgp_v6_password(&oversized, "passphrase").is_err());
     }
 }

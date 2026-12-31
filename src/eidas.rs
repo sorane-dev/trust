@@ -685,6 +685,40 @@ pub fn evaluate_eidas_signature(
     pool: &TrustListPool,
     crypto_policy: Option<&CryptoPolicy>,
 ) -> EidasValidationReport {
+    evaluate_eidas_signature_with_algs(
+        integrity,
+        path_report,
+        signer_cert_der,
+        timestamp,
+        pool,
+        crypto_policy,
+        &[],
+    )
+}
+
+#[cfg(feature = "verification")]
+fn extract_rsa_modulus_bits(cert_der: &[u8]) -> Option<u32> {
+    use rsa::{PublicKey, traits::PublicKeyParts};
+    use x509_cert::{
+        Certificate,
+        der::{Decode, referenced::OwnedToRef},
+    };
+    let cert = Certificate::from_der(cert_der).ok()?;
+    let spki = cert.tbs_certificate().subject_public_key_info();
+    let key = PublicKey::try_from(spki.owned_to_ref()).ok()?;
+    Some(key.n().as_ref().bit_width())
+}
+
+#[cfg(feature = "verification")]
+pub(crate) fn evaluate_eidas_signature_with_algs(
+    integrity: &SignatureCheck,
+    path_report: &CertificatePathReport,
+    signer_cert_der: &[u8],
+    timestamp: Option<&TimestampEvidence>,
+    pool: &TrustListPool,
+    crypto_policy: Option<&CryptoPolicy>,
+    signature_algorithms: &[&str],
+) -> EidasValidationReport {
     let mut diagnostics = pool.warnings();
 
     // Determine Best Signature Time (PoE from trusted timestamp if present, else validation clock).
@@ -726,13 +760,38 @@ pub fn evaluate_eidas_signature(
         }
     }
 
-    // 2. Evaluate optional ETSI TS 119 312 cryptographic suitability policy on signer certificate algorithm.
+    // 2. Evaluate optional ETSI TS 119 312 cryptographic suitability policy on signer certificate
+    //    (including RSA modulus bit length) and the signature's own algorithm(s) when supplied.
     let embedded = EmbeddedCertificate::from_der(signer_cert_der, true);
+    let rsa_bits = extract_rsa_modulus_bits(signer_cert_der);
     let crypto_suitability = crypto_policy.and_then(|policy| {
-        let alg = embedded
-            .as_ref()
-            .and_then(|c| c.identity.signature_algorithm.as_deref())?;
-        Some(policy.check_algorithm(alg, None, best_signature_time_unix))
+        let mut candidates: Vec<&str> = Vec::with_capacity(2 + signature_algorithms.len());
+        if let Some(ref cert) = embedded {
+            if let Some(sig_alg) = cert.identity.signature_algorithm.as_deref() {
+                candidates.push(sig_alg);
+            }
+            if !cert.public_key_algorithm.is_empty() {
+                candidates.push(cert.public_key_algorithm.as_str());
+            }
+        }
+        for &alg in signature_algorithms {
+            if !alg.is_empty() {
+                candidates.push(alg);
+            }
+        }
+        if candidates.is_empty() {
+            return rsa_bits
+                .map(|bits| policy.check_algorithm("rsa", Some(bits), best_signature_time_unix));
+        }
+        let mut last_ok = None;
+        for alg in candidates {
+            let suit = policy.check_algorithm(alg, rsa_bits, best_signature_time_unix);
+            if !suit.acceptable {
+                return Some(suit);
+            }
+            last_ok = Some(suit);
+        }
+        last_ok
     });
     if let Some(ref suit) = crypto_suitability
         && !suit.acceptable
@@ -1093,6 +1152,119 @@ mod tests {
         assert_eq!(
             hist_report.qualification,
             CertificateQualification::NotQualified
+        );
+    }
+
+    #[cfg(feature = "verification")]
+    #[test]
+    fn evaluate_eidas_signature_enforces_rsa_modulus_bits_and_sig_algorithm() {
+        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = body.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else if len <= 0xFF {
+                out.push(0x81);
+                out.push(len as u8);
+            } else {
+                out.push(0x82);
+                out.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        fn seq(items: &[Vec<u8>]) -> Vec<u8> {
+            let body: Vec<u8> = items.iter().flat_map(|v| v.iter().copied()).collect();
+            tlv(0x30, &body)
+        }
+        fn bitstr(bytes: &[u8]) -> Vec<u8> {
+            let mut b = Vec::with_capacity(1 + bytes.len());
+            b.push(0);
+            b.extend_from_slice(bytes);
+            tlv(0x03, &b)
+        }
+
+        // Build a synthetic DER X.509 certificate with a 2048-bit RSA SubjectPublicKeyInfo.
+        let mut modulus = vec![0x00u8; 257];
+        modulus[1] = 0x80; // MSB set => exact 2048-bit modulus
+        modulus[256] = 0x01; // odd
+        let rsa_pub = seq(&[tlv(0x02, &modulus), tlv(0x02, &[0x01, 0x00, 0x01])]);
+        let rsa_alg = seq(&[
+            tlv(
+                0x06,
+                &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01],
+            ),
+            tlv(0x05, &[]),
+        ]);
+        let spki = seq(&[rsa_alg, bitstr(&rsa_pub)]);
+        let sig_alg = seq(&[
+            tlv(
+                0x06,
+                &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B],
+            ), // sha256WithRSAEncryption
+            tlv(0x05, &[]),
+        ]);
+        let dn = seq(&[tlv(
+            0x31,
+            &seq(&[tlv(0x06, &[0x55, 0x04, 0x03]), tlv(0x0C, b"RSA2048 Signer")]),
+        )]);
+        let tbs = seq(&[
+            tlv(0xA0, &tlv(0x02, &[2])),
+            tlv(0x02, &[1]),
+            sig_alg.clone(),
+            dn.clone(),
+            seq(&[tlv(0x17, b"260101000000Z"), tlv(0x17, b"350101000000Z")]),
+            dn,
+            spki,
+        ]);
+        let cert_der = seq(&[tbs, sig_alg, bitstr(&[0x01; 256])]);
+        assert_eq!(extract_rsa_modulus_bits(&cert_der), Some(2048));
+
+        let pool = TrustListPool::new();
+        let policy = CryptoPolicy::default();
+        let post_cutoff_time = parse_iso8601_utc_unix("2032-01-01T00:00:00Z").expect("ts");
+        let path_post = CertificatePathReport {
+            verification_time_unix_seconds: post_cutoff_time,
+            status: CertificatePathStatus::Validated,
+            chain: Vec::new(),
+            revocation: RevocationStatus::Good,
+            reason: None,
+            matched_anchor_sha256: None,
+            direct_trust_anchor: false,
+        };
+        let rep = evaluate_eidas_signature(
+            &SignatureCheck::Match,
+            &path_post,
+            &cert_der,
+            None,
+            &pool,
+            Some(&policy),
+        );
+        assert_eq!(rep.main_indication, EtsiMainIndication::Indeterminate);
+        assert_eq!(
+            rep.sub_indication,
+            Some(EtsiSubIndication::CryptoConstraintsFailure)
+        );
+        assert!(rep.crypto_suitability.is_some_and(|s| !s.acceptable));
+
+        // Before 2031 cutoff, 2048-bit RSA passes, but a weak SHA-1 signature algorithm fails.
+        let pre_cutoff_time = parse_iso8601_utc_unix("2026-06-01T00:00:00Z").expect("ts");
+        let path_pre = CertificatePathReport {
+            verification_time_unix_seconds: pre_cutoff_time,
+            ..path_post
+        };
+        let rep_weak_sig = evaluate_eidas_signature_with_algs(
+            &SignatureCheck::Match,
+            &path_pre,
+            &cert_der,
+            None,
+            &pool,
+            Some(&policy),
+            &["1.2.840.113549.1.1.5"], // sha1WithRSAEncryption
+        );
+        assert_eq!(
+            rep_weak_sig.sub_indication,
+            Some(EtsiSubIndication::CryptoConstraintsFailure)
         );
     }
 }

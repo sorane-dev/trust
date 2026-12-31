@@ -16,7 +16,7 @@ use crate::{
 
 #[cfg(feature = "verification")]
 use crate::{
-    eidas::{CryptoPolicy, EidasValidationReport, evaluate_eidas_signature},
+    eidas::{CryptoPolicy, EidasValidationReport, evaluate_eidas_signature_with_algs},
     hash::sha256_hex,
     pki::{CertificatePathReport, CertificateValidator},
     trust_list::TrustListPool,
@@ -187,9 +187,19 @@ pub fn parse_compact_jades(compact: &str) -> Result<ParsedCompactJades, TrustErr
     let header_bytes = decode_base64url(header_b64).ok_or_else(|| {
         TrustError::CertificateValidation("invalid base64url in JWS protected header".into())
     })?;
-    let header: JadesProtectedHeader = serde_json::from_slice(&header_bytes).map_err(|err| {
+    let header_value: serde_json::Value = serde_json::from_slice(&header_bytes).map_err(|err| {
         TrustError::CertificateValidation(format!("invalid JAdES protected header JSON: {err}"))
     })?;
+    let Some(header_obj) = header_value.as_object() else {
+        return Err(TrustError::CertificateValidation(
+            "JAdES protected header must be a JSON object".into(),
+        ));
+    };
+    let has_crit_key = header_obj.contains_key("crit");
+    let header: JadesProtectedHeader =
+        serde_json::from_value(header_value.clone()).map_err(|err| {
+            TrustError::CertificateValidation(format!("invalid JAdES protected header JSON: {err}"))
+        })?;
     if header.alg.trim().is_empty() || header.alg.eq_ignore_ascii_case("none") {
         return Err(TrustError::CertificateValidation(
             "JAdES header must specify a cryptographic alg (not 'none')".into(),
@@ -200,16 +210,78 @@ pub fn parse_compact_jades(compact: &str) -> Result<ParsedCompactJades, TrustErr
             "unencoded detached RFC 7797 payloads (b64=false) are not supported".into(),
         ));
     }
-    // RFC 7515 §4.1.11: reject any critical header parameter not understood by this verifier.
-    for crit_param in &header.crit {
-        let supported = matches!(
-            crit_param.as_str(),
-            "sigT" | "sigPId" | "x5t#o" | "sigX5ts" | "srCms" | "iat" | "cty" | "b64"
-        );
-        if !supported {
-            return Err(TrustError::Unsupported(format!(
-                "unsupported critical JAdES header parameter: '{crit_param}'"
-            )));
+    if let Some(ref sig_t) = header.sig_t
+        && crate::trust_list::parse_iso8601_utc_unix(sig_t).is_none()
+    {
+        return Err(TrustError::CertificateValidation(
+            "JAdES sigT header is not a valid ISO-8601 timestamp".into(),
+        ));
+    }
+    if let Some(ref sig_pid) = header.sig_pid
+        && !sig_pid.is_object()
+    {
+        return Err(TrustError::CertificateValidation(
+            "JAdES sigPId header must be a JSON object".into(),
+        ));
+    }
+    // RFC 7515 §4.1.11: crit must be a non-empty array of unique non-standard extension names,
+    // every listed name must be present in the protected header object, and every listed
+    // extension must actually be understood and validated by this verifier.
+    if has_crit_key {
+        if header.crit.is_empty() {
+            return Err(TrustError::CertificateValidation(
+                "JAdES crit header must not be empty".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(header.crit.len());
+        for crit_param in &header.crit {
+            if !seen.insert(crit_param.as_str()) {
+                return Err(TrustError::CertificateValidation(format!(
+                    "duplicate JAdES crit header parameter: '{crit_param}'"
+                )));
+            }
+            let is_standard_jose = matches!(
+                crit_param.as_str(),
+                "alg"
+                    | "jku"
+                    | "jwk"
+                    | "kid"
+                    | "x5u"
+                    | "x5c"
+                    | "x5t"
+                    | "x5t#S256"
+                    | "typ"
+                    | "cty"
+                    | "crit"
+                    | "enc"
+                    | "zip"
+                    | "epk"
+                    | "apu"
+                    | "apv"
+                    | "iv"
+                    | "tag"
+                    | "p2s"
+                    | "p2c"
+            );
+            if is_standard_jose {
+                return Err(TrustError::CertificateValidation(format!(
+                    "standard JOSE header parameter '{crit_param}' must not appear in crit"
+                )));
+            }
+            let supported = matches!(crit_param.as_str(), "sigT" | "sigPId" | "b64");
+            if !supported {
+                return Err(TrustError::Unsupported(format!(
+                    "unsupported critical JAdES header parameter: '{crit_param}'"
+                )));
+            }
+            if !header_obj
+                .get(crit_param.as_str())
+                .is_some_and(|v| !v.is_null())
+            {
+                return Err(TrustError::CertificateValidation(format!(
+                    "JAdES crit header parameter '{crit_param}' is not present in protected header"
+                )));
+            }
         }
     }
 
@@ -335,13 +407,14 @@ pub fn verify_compact_jades_with_validator(
     }
 
     let eidas = trust_pool.map(|pool| {
-        evaluate_eidas_signature(
+        evaluate_eidas_signature_with_algs(
             &SignatureCheck::Match,
             &certificate_path,
             &verified.signer_cert_der,
             None,
             pool,
             crypto_policy,
+            &[verified.header.alg.as_str()],
         )
     });
 
@@ -1016,6 +1089,72 @@ mod tests {
         // alg: "none" must be rejected.
         let none_hdr = encode_base64url(br#"{"alg":"none"}"#);
         assert!(parse_compact_jades(&format!("{none_hdr}.{pay}.{sig}")).is_err());
+    }
+
+    #[test]
+    fn enforces_strict_rfc7515_crit_header_rules() {
+        let pay = encode_base64url(br#"{"ok":true}"#);
+        let sig = encode_base64url(&[0x22u8; 64]);
+        let make = |hdr: &[u8]| format!("{}.{pay}.{sig}", encode_base64url(hdr));
+
+        // Empty crit array must be rejected.
+        assert!(parse_compact_jades(&make(br#"{"alg":"ES256","crit":[]}"#)).is_err());
+
+        // Duplicate crit entries must be rejected.
+        assert!(
+            parse_compact_jades(&make(
+                br#"{"alg":"ES256","sigT":"2026-06-01T00:00:00Z","crit":["sigT","sigT"]}"#
+            ))
+            .is_err()
+        );
+
+        // Standard RFC 7515 headers must not appear in crit.
+        for std_hdr in [
+            br#"{"alg":"ES256","cty":"application/json","crit":["cty"]}"#.as_slice(),
+            br#"{"alg":"ES256","typ":"JAdES","crit":["typ"]}"#.as_slice(),
+            br#"{"alg":"ES256","kid":"k1","crit":["kid"]}"#.as_slice(),
+            br#"{"alg":"ES256","crit":["alg"]}"#.as_slice(),
+            br#"{"alg":"ES256","crit":["crit"]}"#.as_slice(),
+        ] {
+            assert!(parse_compact_jades(&make(std_hdr)).is_err());
+        }
+
+        // Unparsed/unvalidated extensions must be rejected in crit.
+        for unparsed in [
+            br#"{"alg":"ES256","x5t#o":{},"crit":["x5t#o"]}"#.as_slice(),
+            br#"{"alg":"ES256","sigX5ts":[],"crit":["sigX5ts"]}"#.as_slice(),
+            br#"{"alg":"ES256","srCms":[],"crit":["srCms"]}"#.as_slice(),
+            br#"{"alg":"ES256","iat":12345,"crit":["iat"]}"#.as_slice(),
+        ] {
+            assert!(parse_compact_jades(&make(unparsed)).is_err());
+        }
+
+        // crit referencing a parameter absent (or null) in protected header must be rejected.
+        assert!(parse_compact_jades(&make(br#"{"alg":"ES256","crit":["sigT"]}"#)).is_err());
+        assert!(
+            parse_compact_jades(&make(br#"{"alg":"ES256","sigT":null,"crit":["sigT"]}"#)).is_err()
+        );
+
+        // Malformed sigT or non-object sigPId must be rejected.
+        assert!(
+            parse_compact_jades(&make(
+                br#"{"alg":"ES256","sigT":"not-a-timestamp","crit":["sigT"]}"#
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_compact_jades(&make(
+                br#"{"alg":"ES256","sigPId":"not-obj","crit":["sigPId"]}"#
+            ))
+            .is_err()
+        );
+
+        // Valid crit with all actually parsed & validated extensions succeeds.
+        let valid = parse_compact_jades(&make(
+            br#"{"alg":"ES256","sigT":"2026-06-01T00:00:00Z","sigPId":{"id":"urn:example:pol"},"b64":true,"crit":["sigT","sigPId","b64"]}"#,
+        ))
+        .expect("valid crit");
+        assert_eq!(valid.header.crit, vec!["sigT", "sigPId", "b64"]);
     }
 
     #[test]

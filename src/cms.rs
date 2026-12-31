@@ -65,13 +65,18 @@ pub const fn oid(s: &str) -> ObjectIdentifier {
     ObjectIdentifier::new_unwrap(s)
 }
 
+struct RawSignedAttrsEntry {
+    signature: Vec<u8>,
+    raw_attrs: Vec<u8>,
+}
+
 /// Decoded CMS `SignedData` plus any preserved raw `signedAttrs` encodings (with the
 /// outer `[0]` IMPLICIT tag replaced by `SET OF` `0x31`) needed when the signer signed
 /// non-canonically ordered attributes.
 pub struct DecodedSignedData {
     /// Decoded CMS `SignedData` structure.
     pub data: SignedData,
-    raw_signed_attrs: Vec<Vec<u8>>,
+    raw_signed_attrs: Vec<RawSignedAttrsEntry>,
 }
 
 impl Deref for DecodedSignedData {
@@ -368,9 +373,10 @@ fn iter_der_children(mut body: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
     Some(children)
 }
 
-/// Extract each `SignerInfo`'s original `signedAttrs` bytes with the `[0]` IMPLICIT tag
-/// replaced by `SET OF` (`0x31`), preserving original attribute order for fallback verification.
-fn extract_raw_signed_attrs(der_content_info: &[u8]) -> Vec<Vec<u8>> {
+/// Extract each `SignerInfo`'s original `signedAttrs` bytes (with `[0]` IMPLICIT replaced by
+/// `SET OF` `0x31`) paired with that `SignerInfo`'s raw signature bytes so fallback verification
+/// remains bound even when `SetOfVec<SignerInfo>` re-sorts entries during DER decoding.
+fn extract_raw_signed_attrs(der_content_info: &[u8]) -> Vec<RawSignedAttrsEntry> {
     let mut result = Vec::new();
     let Some((ci_tag, ci_body, _)) = split_der_tlv(der_content_info) else {
         return result;
@@ -407,12 +413,55 @@ fn extract_raw_signed_attrs(der_content_info: &[u8]) -> Vec<Vec<u8>> {
             continue;
         };
         if let Some((_, attrs_body)) = si_fields.get(3).filter(|(tag, _)| *tag == [0xa0])
-            && let Ok(encoded) = encode_der_tlv(&[0x31], attrs_body)
+            && let Some((_, sig_body)) = si_fields.get(5).filter(|(tag, _)| *tag == [0x04])
+            && let Ok(raw_attrs) = encode_der_tlv(&[0x31], attrs_body)
         {
-            result.push(encoded);
+            result.push(RawSignedAttrsEntry {
+                signature: sig_body.to_vec(),
+                raw_attrs,
+            });
         }
     }
     result
+}
+
+/// Verify that `raw` (`SET OF Attribute`) decodes to the exact same attribute multiset as `attrs`.
+fn raw_signed_attrs_match(raw: &[u8], attrs: &Attributes) -> bool {
+    let Some((tag, set_body, consumed)) = split_der_tlv(raw) else {
+        return false;
+    };
+    if tag != [0x31] || consumed != raw.len() {
+        return false;
+    }
+    let mut raw_attr_ders = Vec::with_capacity(attrs.len());
+    let mut rest = set_body;
+    while !rest.is_empty() {
+        let Some((_, _, child_len)) = split_der_tlv(rest) else {
+            return false;
+        };
+        let child_tlv = &rest[..child_len];
+        let Ok(attr) = x509_cert::attr::Attribute::from_der(child_tlv) else {
+            return false;
+        };
+        let Ok(canonical) = attr.to_der() else {
+            return false;
+        };
+        raw_attr_ders.push(canonical);
+        rest = &rest[child_len..];
+    }
+    if raw_attr_ders.len() != attrs.len() {
+        return false;
+    }
+    let mut expected_ders = Vec::with_capacity(attrs.len());
+    for attr in attrs.iter() {
+        let Ok(canonical) = attr.to_der() else {
+            return false;
+        };
+        expected_ders.push(canonical);
+    }
+    raw_attr_ders.sort_unstable();
+    expected_ders.sort_unstable();
+    raw_attr_ders == expected_ders
 }
 
 #[derive(Sequence)]
@@ -522,13 +571,12 @@ pub fn verify_signer<'a>(
     match verify_signature(signer, cert, &der_attrs) {
         Ok(()) => {}
         Err(SignatureCheck::Mismatch) => {
-            let mut matched_raw = false;
-            for raw in &decoded.raw_signed_attrs {
-                if raw != &der_attrs && verify_signature(signer, cert, raw).is_ok() {
-                    matched_raw = true;
-                    break;
-                }
-            }
+            let matched_raw = decoded.raw_signed_attrs.iter().any(|entry| {
+                entry.signature == signer.signature.as_bytes()
+                    && entry.raw_attrs != der_attrs
+                    && raw_signed_attrs_match(&entry.raw_attrs, attrs)
+                    && verify_signature(signer, cert, &entry.raw_attrs).is_ok()
+            });
             if !matched_raw {
                 return Err(SignatureCheck::Mismatch);
             }

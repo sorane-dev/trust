@@ -21,6 +21,8 @@ const AGE_ARMOR_BEGIN: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 const AGE_ARMOR_END: &str = "-----END AGE ENCRYPTED FILE-----";
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 const STREAM_TAG_SIZE: usize = 16;
+const MAX_AGE_INPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_AGE_STANZA_LINES: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Field arithmetic modulo p = 2^255 - 19 (radix 2^51, 5 limbs) for RFC 7748
@@ -539,16 +541,23 @@ pub enum AgeRecipient {
 }
 
 fn read_ssh_str<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
-    if *pos + 4 > buf.len() {
-        return Err("truncated SSH public key blob".to_string());
-    }
-    let len = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]) as usize;
-    *pos += 4;
-    if *pos + len > buf.len() {
-        return Err("truncated SSH public key field".to_string());
-    }
-    let out = &buf[*pos..*pos + len];
-    *pos += len;
+    let header_end = pos
+        .checked_add(4)
+        .ok_or_else(|| "truncated SSH public key blob".to_string())?;
+    let len_bytes: [u8; 4] = buf
+        .get(*pos..header_end)
+        .ok_or_else(|| "truncated SSH public key blob".to_string())?
+        .try_into()
+        .map_err(|_| "truncated SSH public key blob".to_string())?;
+    let len = usize::try_from(u32::from_be_bytes(len_bytes))
+        .map_err(|_| "SSH public key field length overflow".to_string())?;
+    let end = header_end
+        .checked_add(len)
+        .ok_or_else(|| "SSH public key field length overflow".to_string())?;
+    let out = buf
+        .get(header_end..end)
+        .ok_or_else(|| "truncated SSH public key field".to_string())?;
+    *pos = end;
     Ok(out)
 }
 
@@ -626,6 +635,9 @@ pub fn is_age_encrypted(bytes: &[u8]) -> bool {
 }
 
 fn decode_age_armor(bytes: &[u8]) -> Result<(Vec<u8>, bool), String> {
+    if bytes.len() > MAX_AGE_INPUT_BYTES {
+        return Err("age input exceeds size limit".to_string());
+    }
     if bytes.starts_with(AGE_HEADER_PREFIX.as_bytes()) {
         return Ok((bytes.to_vec(), false));
     }
@@ -718,6 +730,9 @@ struct ParsedAgeFile {
 }
 
 fn parse_age_file(input: &[u8]) -> Result<ParsedAgeFile, String> {
+    if input.len() > MAX_AGE_INPUT_BYTES {
+        return Err("age input exceeds size limit".to_string());
+    }
     let (raw, armored) = decode_age_armor(input)?;
     if !raw.starts_with(AGE_HEADER_PREFIX.as_bytes()) {
         return Err("missing age-encryption.org/v1 header".to_string());
@@ -770,7 +785,12 @@ fn parse_age_file(input: &[u8]) -> Result<ParsedAgeFile, String> {
             args.push(arg.to_string());
         }
         let mut body_b64 = String::new();
+        let mut body_lines = 0usize;
         loop {
+            body_lines += 1;
+            if body_lines > MAX_AGE_STANZA_LINES {
+                return Err("age stanza body exceeds line limit".to_string());
+            }
             let bline = read_line(&raw, &mut pos)?;
             if bline.len() > 64 {
                 return Err("age stanza body line exceeds 64 chars".to_string());
@@ -1649,5 +1669,30 @@ mod tests {
 
         let pq_eve = generate_age_pq_identity(&mut rng);
         assert!(decrypt_age(&armored, &pq_eve.secret_key).is_err());
+    }
+
+    #[test]
+    fn age_enforces_input_caps_stanza_line_cap_and_ssh_overflow_safety() {
+        // 1. Overflow-safe SSH length prefix
+        let mut pos = 0usize;
+        assert!(read_ssh_str(&[0xFF, 0xFF, 0xFF, 0xFF, 0x01], &mut pos).is_err());
+        let mut near_max = usize::MAX - 1;
+        assert!(read_ssh_str(&[0x00, 0x00, 0x00, 0x01, 0x41], &mut near_max).is_err());
+
+        // 2. Stanza line count cap
+        let mut bloated = AGE_HEADER_PREFIX.as_bytes().to_vec();
+        bloated.extend_from_slice(b"-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+        let line64 = format!("{}\n", "A".repeat(64));
+        for _ in 0..=MAX_AGE_STANZA_LINES {
+            bloated.extend_from_slice(line64.as_bytes());
+        }
+        bloated.extend_from_slice(b"A\n--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+        let err = inspect_age_header(&bloated).unwrap_err();
+        assert!(err.contains("line limit"), "unexpected error: {err}");
+
+        // 3. Upfront input byte cap
+        let oversized = vec![b'A'; MAX_AGE_INPUT_BYTES + 1];
+        let err = inspect_age_header(&oversized).unwrap_err();
+        assert!(err.contains("size limit"), "unexpected error: {err}");
     }
 }

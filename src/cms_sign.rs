@@ -907,6 +907,10 @@ fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     } else if len <= 0xFFFF {
         out.push(0x82);
         out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= 0xFF_FFFF {
+        out.push(0x83);
+        let bytes = (len as u32).to_be_bytes();
+        out.extend_from_slice(&bytes[1..]);
     } else {
         out.push(0x84);
         out.extend_from_slice(&(len as u32).to_be_bytes());
@@ -995,5 +999,18 @@ fn der_cms_time(unix_secs: u64) -> Result<Vec<u8>, TrustError> {
         Err(TrustError::CertificateValidation(
             "signing_time_unix_seconds is out of ASN.1 range".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_three_byte_der_length_with_0x83() {
+        let body = vec![0xBBu8; 0x01_0000];
+        let encoded = der_tlv(0x04, &body);
+        assert_eq!(&encoded[..5], &[0x04, 0x83, 0x01, 0x00, 0x00]);
+        assert_eq!(encoded.len(), 5 + body.len());
     }
 }

@@ -126,26 +126,60 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Pure-Rust standard Base64 decoder (RFC 4648, rejecting non-Base64 bytes).
+/// Pure-Rust strict standard Base64 decoder (RFC 4648 §4).
+///
+/// Rejects lengths not divisible by 4, non-Base64 characters, padding outside the final
+/// 4-character quantum, trailing bytes after `=`, and non-zero canonical padding bits.
 pub fn decode_standard_base64(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf: u32 = 0;
-    let mut bits: u32 = 0;
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => (b - b'A') as u32,
-            b'a'..=b'z' => (b - b'a' + 26) as u32,
-            b'0'..=b'9' => (b - b'0' + 52) as u32,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        buf = (buf << 6) | val;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
+    fn decode_char(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let bytes = input.as_bytes();
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    if chunks.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let total_chunks = chunks.len();
+    let mut out = Vec::with_capacity(total_chunks * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let v0 = decode_char(chunk[0])?;
+        let v1 = decode_char(chunk[1])?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') => {
+                if !is_last || (v1 & 0x0f) != 0 {
+                    return None;
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+            }
+            (b'=', _) => return None,
+            (c2, b'=') => {
+                let v2 = decode_char(c2)?;
+                if !is_last || (v2 & 0x03) != 0 {
+                    return None;
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+            }
+            (c2, c3) => {
+                let v2 = decode_char(c2)?;
+                let v3 = decode_char(c3)?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+                out.push(((v2 & 0x03) << 6) | v3);
+            }
         }
     }
     Some(out)
@@ -174,9 +208,32 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(decode_standard_base64("").as_deref(), Some(&b""[..]));
+        assert_eq!(decode_standard_base64("Zg==").as_deref(), Some(&b"f"[..]));
+        assert_eq!(decode_standard_base64("Zm8=").as_deref(), Some(&b"fo"[..]));
         assert_eq!(
             decode_standard_base64("Zm9vYmFy").as_deref(),
             Some(&b"foobar"[..])
         );
+    }
+
+    #[test]
+    fn base64_rejects_malformed_padding_lengths_and_nonzero_pad_bits() {
+        // Invalid lengths (% 4 != 0)
+        assert!(decode_standard_base64("Z").is_none());
+        assert!(decode_standard_base64("Zg").is_none());
+        assert!(decode_standard_base64("Zg=").is_none());
+        assert!(decode_standard_base64("Zm8").is_none());
+        // Trailing bytes after '='
+        assert!(decode_standard_base64("Zg==AAAA").is_none());
+        assert!(decode_standard_base64("Zg==!").is_none());
+        assert!(decode_standard_base64("Zm8=AAAA").is_none());
+        assert!(decode_standard_base64("Zg=A").is_none());
+        // Non-zero trailing pad bits ('h' = 33 = 0b100001 has low 4 bits != 0; '9' = 61 = 0b111101 has low 2 bits != 0)
+        assert!(decode_standard_base64("Zh==").is_none());
+        assert!(decode_standard_base64("Zm9=").is_none());
+        // Padding in non-final positions
+        assert!(decode_standard_base64("====").is_none());
+        assert!(decode_standard_base64("=AAA").is_none());
     }
 }

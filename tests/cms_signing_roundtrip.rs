@@ -242,3 +242,97 @@ fn two_phase_prepared_cms_matches_sync_signing_and_supports_tsq() {
     assert_eq!(tsq_384[0], 0x30);
     assert!(tsq_384.len() > 60);
 }
+
+#[test]
+fn cross_signer_info_raw_signed_attrs_forgery_is_rejected() {
+    let ca_key = SigningKey::from_bytes(&[0x41u8; 32].into()).expect("ca key");
+    let leaf_key = SigningKey::from_bytes(&[0x42u8; 32].into()).expect("leaf key");
+    let leaf_cert = issue_p256_cert(2, "Test Root CA", "Signer", &leaf_key, &ca_key, false);
+
+    let oid_signed_data = der_oid(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]);
+    let oid_data = der_oid(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01]);
+    let oid_content_type = der_oid(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03]);
+    let oid_message_digest = der_oid(&[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04]);
+    let sha256_alg = der_seq(&[
+        der_oid(&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]),
+        der_tlv(0x05, &[]),
+    ]);
+    let ecdsa_sha256_alg = der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
+
+    let payload_legit = b"legitimate document";
+    let payload_forged = b"forged document payload";
+
+    // Build SignerInfo #0 with legitimately signed attributes in non-canonical DER order
+    // (messageDigest before contentType) so raw_signed_attrs[0] differs from canonical DER.
+    let attr_ct = der_seq(&[oid_content_type, der_set(std::slice::from_ref(&oid_data))]);
+    let attr_md_legit = der_seq(&[
+        oid_message_digest.clone(),
+        der_set(&[der_tlv(0x04, &sorane_trust::sha256_bytes(payload_legit))]),
+    ]);
+    let mut non_canonical_attrs = vec![attr_ct.clone(), attr_md_legit];
+    non_canonical_attrs.sort();
+    non_canonical_attrs.reverse(); // deliberately non-canonical order
+    let raw_set_legit = der_set(&non_canonical_attrs);
+    let legit_sig: DerSignature = leaf_key.sign(&raw_set_legit);
+    let mut implicit_legit = raw_set_legit;
+    implicit_legit[0] = 0xA0;
+
+    let sid = der_seq(&[der_name("Test Root CA"), der_tlv(0x02, &[2])]);
+    let si_legit = der_seq(&[
+        der_tlv(0x02, &[1]),
+        sid.clone(),
+        sha256_alg.clone(),
+        implicit_legit,
+        ecdsa_sha256_alg.clone(),
+        der_tlv(0x04, legit_sig.as_bytes()),
+    ]);
+
+    // Build SignerInfo #1: forged signedAttrs for payload_forged reusing si_legit's signature!
+    let attr_md_forged = der_seq(&[
+        oid_message_digest,
+        der_set(&[der_tlv(0x04, &sorane_trust::sha256_bytes(payload_forged))]),
+    ]);
+    let mut forged_attrs = vec![attr_ct, attr_md_forged];
+    forged_attrs.sort();
+    let mut implicit_forged = der_set(&forged_attrs);
+    implicit_forged[0] = 0xA0;
+    let si_forged = der_seq(&[
+        der_tlv(0x02, &[1]),
+        sid,
+        sha256_alg.clone(),
+        implicit_forged,
+        ecdsa_sha256_alg,
+        der_tlv(0x04, legit_sig.as_bytes()),
+    ]);
+
+    let mut sis = vec![si_legit, si_forged];
+    sis.sort();
+    let encap = der_seq(&[oid_data]);
+    let signed_data = der_seq(&[
+        der_tlv(0x02, &[1]),
+        der_set(&[sha256_alg]),
+        encap,
+        der_tlv(0xA0, &leaf_cert),
+        der_set(&sis),
+    ]);
+    let cms_der = der_seq(&[oid_signed_data, der_tlv(0xA0, &signed_data)]);
+
+    let decoded = cms::decode_signed_data(&cms_der, false).expect("decode multi-signer CMS");
+    assert_eq!(decoded.signer_infos.0.len(), 2);
+
+    // Exactly one SignerInfo verifies payload_legit (via its own non-canonical raw_signed_attrs),
+    // and NEITHER SignerInfo may verify payload_forged!
+    let legit_ok = decoded
+        .signer_infos
+        .0
+        .as_slice()
+        .iter()
+        .filter(|si| cms::verify_signer(&decoded, si, &[payload_legit]).is_ok())
+        .count();
+    assert_eq!(legit_ok, 1);
+
+    for si in decoded.signer_infos.0.as_slice() {
+        let res = cms::verify_signer(&decoded, si, &[payload_forged]);
+        assert_eq!(res.err(), Some(SignatureCheck::Mismatch));
+    }
+}
