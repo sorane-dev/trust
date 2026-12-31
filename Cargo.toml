@@ -31,6 +31,7 @@ verification = [
     "dep:rsa",
     "dep:sha2",
     "dep:sha3",
+    "dep:shake",
     "dep:x509-cert",
 ]
 experimental-pqc = ["verification", "certval/pqc"]
@@ -44,7 +45,8 @@ rsa = { version = "0.10", default-features = false, features = ["encoding", "pkc
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false, features = ["oid"], optional = true }
-sha3 = { version = "0.11", default-features = false, optional = true }
+sha3 = { version = "0.12", default-features = false, optional = true }
+shake = { version = "0.1", default-features = false, optional = true }
 x509-cert = { version = "0.3.2", default-features = false, optional = true }
 
 [dev-dependencies]

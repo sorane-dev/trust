@@ -14,7 +14,7 @@ use ml_kem::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sha3::{Digest as _, Sha3_256, Sha3_512};
+use sha3::{Sha3_256, Sha3_512};
 
 const AGE_HEADER_PREFIX: &str = "age-encryption.org/v1\n";
 const AGE_ARMOR_BEGIN: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
@@ -848,16 +848,16 @@ fn hkdf_sha256_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], String> {
-    use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key)
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
         .map_err(|_| "invalid HMAC-SHA256 key".to_string())?;
     mac.update(data);
     Ok(mac.finalize().into_bytes().into())
 }
 
 fn hmac_sha256_verify(key: &[u8], data: &[u8], expected: &[u8]) -> bool {
-    use hmac::{Hmac, Mac};
-    let Ok(mut mac) = <Hmac<Sha256> as Mac>::new_from_slice(key) else {
+    use hmac::{Hmac, KeyInit, Mac};
+    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(key) else {
         return false;
     };
     mac.update(data);
