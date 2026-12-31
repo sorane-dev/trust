@@ -86,8 +86,9 @@ fn aes256_gcm_seal(
     };
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|_| "invalid AES-256-GCM key".to_string())?;
+    let nonce = Nonce::from(nonce12);
     cipher
-        .encrypt(Nonce::from_slice(&nonce12), Payload { msg: pt, aad })
+        .encrypt(&nonce, Payload { msg: pt, aad })
         .map_err(|_| "AES-256-GCM seal failed".to_string())
 }
 
@@ -103,8 +104,9 @@ fn aes256_gcm_open(
     };
     let cipher =
         Aes256Gcm::new_from_slice(key).map_err(|_| "invalid AES-256-GCM key".to_string())?;
+    let nonce = Nonce::from(nonce12);
     cipher
-        .decrypt(Nonce::from_slice(&nonce12), Payload { msg: ct, aad })
+        .decrypt(&nonce, Payload { msg: ct, aad })
         .map_err(|_| "wrong password or tampered OpenPGP ciphertext".to_string())
 }
 

@@ -11,10 +11,8 @@ use cms::{
     signed_data::{SignedData, SignerIdentifier, SignerInfo},
 };
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use sha3::{
-    Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256,
-    digest::{ExtendableOutput, Update},
-};
+use sha3::{Sha3_256, Sha3_384, Sha3_512};
+use shake::{ExtendableOutput, Shake128, Shake256, Update};
 use x509_cert::{
     Certificate,
     attr::Attributes,
