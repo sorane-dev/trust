@@ -491,8 +491,8 @@ pub fn mermaid_graph(object: &ArtifactObject) -> Option<String> {
     if let Some(tlog) = object.tables.iter().find(|t| t.title == TLOG_TABLE_TITLE)
         && let Some(first) = tlog.rows.first()
     {
-        let idx_str = first.first().map(String::as_str).unwrap_or("?");
-        let hashes = first.get(4).map(String::as_str).unwrap_or("0");
+        let idx_str = sanitize_label(first.first().map(String::as_str).unwrap_or("?"));
+        let hashes = sanitize_label(first.get(4).map(String::as_str).unwrap_or("0"));
         let _ = writeln!(
             out,
             "  rekor[\"Rekor log #{idx_str} ({hashes} proof hashes)\"]"
@@ -585,5 +585,28 @@ mod tests {
         let ssh = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@sorane\n";
         let res = crate::inspect_artifact(ssh).unwrap().unwrap();
         assert_eq!(res.objects[0].kind, ArtifactKind::SshKey);
+    }
+
+    #[test]
+    fn mermaid_graph_sanitizes_rekor_log_index_and_hash_count() {
+        let mut obj = ArtifactObject::new(ArtifactKind::SigstoreBundle, "test", 10);
+        obj.field("Predicate type", "https://slsa.dev/provenance/v1");
+        let tlog = obj.table(
+            TLOG_TABLE_TITLE,
+            &["Log index", "Kind", "Time", "Tree", "Hashes"],
+            1,
+        );
+        tlog.rows.push(vec![
+            "42\"]\nclick evil \"javascript:alert(1)\"".into(),
+            "dsse".into(),
+            "1700000000".into(),
+            "100".into(),
+            "2\"]\nmalicious --> node".into(),
+        ]);
+        let graph = mermaid_graph(&obj).expect("mermaid graph");
+        assert!(!graph.contains("click evil \"javascript"));
+        assert!(!graph.contains("malicious --> node"));
+        // Only the expected 3 lines: flowchart header, stmt node, rekor node, and stmt --> rekor edge.
+        assert_eq!(graph.lines().count(), 4);
     }
 }

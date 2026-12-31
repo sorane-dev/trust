@@ -274,14 +274,17 @@ pub fn verify_cades_detached_slices(
         CadesLevel::BaselineB
     };
 
+    let sig_alg_oid = signer_info.signature_algorithm.oid.to_string();
+    let digest_alg_oid = signer_info.digest_alg.oid.to_string();
     let eidas = match (trust_pool, certificate_path.as_ref()) {
-        (Some(pool), Some(path)) => Some(evaluate_eidas_signature(
+        (Some(pool), Some(path)) => Some(crate::eidas::evaluate_eidas_signature_with_algs(
             &SignatureCheck::Match,
             path,
             &verified.certificate,
             best_ts,
             pool,
             crypto_policy,
+            &[sig_alg_oid.as_str(), digest_alg_oid.as_str()],
         )),
         _ => None,
     };
@@ -534,7 +537,7 @@ fn wrap_basic_ocsp_response(basic_der: &[u8]) -> Vec<u8> {
 }
 
 fn encode_der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + body.len());
+    let mut out = Vec::with_capacity(6 + body.len());
     out.push(tag);
     let len = body.len();
     if len < 0x80 {
@@ -545,6 +548,10 @@ fn encode_der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     } else if len <= 0xFFFF {
         out.push(0x82);
         out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= 0xFF_FFFF {
+        out.push(0x83);
+        let bytes = (len as u32).to_be_bytes();
+        out.extend_from_slice(&bytes[1..]);
     } else {
         out.push(0x84);
         out.extend_from_slice(&(len as u32).to_be_bytes());
@@ -577,4 +584,21 @@ fn read_der_tlv_with_full(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (tag, body, rest) = read_der_tlv(data)?;
     let used = data.len().checked_sub(rest.len())?;
     Some((tag, body, data.get(..used)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_three_byte_der_length_with_0x83() {
+        let body = vec![0xAAu8; 0x01_2345];
+        let encoded = encode_der_tlv(0x04, &body);
+        assert_eq!(&encoded[..5], &[0x04, 0x83, 0x01, 0x23, 0x45]);
+        assert_eq!(encoded.len(), 5 + body.len());
+        let (tag, decoded_body, rest) = read_der_tlv(&encoded).expect("read tlv");
+        assert_eq!(tag, 0x04);
+        assert_eq!(decoded_body.len(), body.len());
+        assert!(rest.is_empty());
+    }
 }

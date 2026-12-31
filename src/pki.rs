@@ -72,6 +72,7 @@ impl SigningPurpose {
 }
 
 const OCSP_NO_CHECK: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.5");
+const ID_PKIX_OCSP_BASIC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.48.1.1");
 const MIN_RSA_BITS: usize = 2048;
 const MAX_INTERMEDIATES: usize = 8;
 const PATH_SEARCH_STEPS: usize = 128;
@@ -747,7 +748,7 @@ impl CertificateValidator {
         match check_revocation_local(&self.env, &settings, &path, &mut diagnostics) {
             Ok(()) => {
                 if let Some(max_age) = self.revocation_freshness_max_age_seconds
-                    && !self.leaf_revocation_is_fresh(&path, eval_secs, max_age)
+                    && !self.leaf_revocation_is_fresh(&path, cert, eval_secs, max_age)
                 {
                     report.revocation = RevocationStatus::Unknown;
                     report.reason = Some(format!(
@@ -772,17 +773,55 @@ impl CertificateValidator {
     fn leaf_revocation_is_fresh(
         &self,
         path: &CertificationPath,
+        anchor_cert: &Certificate,
         eval_secs: u64,
         max_age: u64,
     ) -> bool {
+        let leaf_issuer_subject_key: &dyn SubjectNameAndKey = path
+            .intermediates
+            .last()
+            .map(|c| c.decoded() as &dyn SubjectNameAndKey)
+            .unwrap_or_else(|| path.trust_anchor.decoded());
+
         // Check OCSP response covering the leaf first (last entry in path.ocsp_responses).
-        if let Some(Some(ocsp_bytes)) = path.ocsp_responses.last()
-            && let Some(produced_at) = extract_ocsp_latest_time_unix(ocsp_bytes)
-        {
-            return eval_secs.saturating_sub(produced_at) <= max_age;
+        if let Some(Some(ocsp_bytes)) = path.ocsp_responses.last() {
+            let Some((produced_at, this_update)) =
+                extract_ocsp_freshness_times(ocsp_bytes, &path.target, leaf_issuer_subject_key)
+            else {
+                return false;
+            };
+            if produced_at > eval_secs || this_update > eval_secs {
+                return false;
+            }
+            let effective = produced_at.min(this_update);
+            return eval_secs - effective <= max_age;
         }
-        // Otherwise check supplied CRLs issued by the leaf's issuer.
+
+        // Otherwise check supplied CRLs issued and cryptographically signed by the leaf's issuer.
         let leaf_issuer = path.target.decoded().tbs_certificate().issuer();
+        let (issuer_subject, crl_sign_allowed, issuer_spki) = match path.intermediates.last() {
+            Some(inter) => {
+                let tbs = inter.decoded().tbs_certificate();
+                let crl_sign = tbs
+                    .get_extension::<KeyUsage>()
+                    .ok()
+                    .flatten()
+                    .is_none_or(|(_, ku)| ku.crl_sign());
+                (tbs.subject(), crl_sign, tbs.subject_public_key_info())
+            }
+            None => {
+                let tbs = anchor_cert.tbs_certificate();
+                let crl_sign = tbs
+                    .get_extension::<KeyUsage>()
+                    .ok()
+                    .flatten()
+                    .is_none_or(|(_, ku)| ku.crl_sign());
+                (tbs.subject(), crl_sign, tbs.subject_public_key_info())
+            }
+        };
+        if !compare_names(leaf_issuer, issuer_subject) || !crl_sign_allowed {
+            return false;
+        }
         let mut freshest_crl: Option<u64> = None;
         for crl_bytes in &self.raw_crls {
             if let Ok(crl) =
@@ -790,15 +829,32 @@ impl CertificateValidator {
                     crl_bytes,
                 )
                 && compare_names(leaf_issuer, &crl.tbs_cert_list.issuer)
+                && crl.signature_algorithm == crl.tbs_cert_list.signature
+                && let Ok(tbs_der) = crl.tbs_cert_list.to_der()
+                && self
+                    .env
+                    .verify_signature_message(
+                        &self.env,
+                        &tbs_der,
+                        &crl.signature,
+                        &crl.signature_algorithm,
+                        issuer_spki,
+                    )
+                    .is_ok()
             {
                 let this_update = crl.tbs_cert_list.this_update.to_unix_duration().as_secs();
-                if this_update <= eval_secs {
+                let next_update_ok = crl
+                    .tbs_cert_list
+                    .next_update
+                    .as_ref()
+                    .is_none_or(|nu| eval_secs <= nu.to_unix_duration().as_secs());
+                if this_update <= eval_secs && next_update_ok {
                     freshest_crl =
                         Some(freshest_crl.map_or(this_update, |prev| prev.max(this_update)));
                 }
             }
         }
-        freshest_crl.is_some_and(|this_update| eval_secs.saturating_sub(this_update) <= max_age)
+        freshest_crl.is_some_and(|this_update| eval_secs - this_update <= max_age)
     }
 
     fn attach_ocsp(&self, path: &mut CertificationPath) -> Result<(), &'static str> {
@@ -1107,48 +1163,37 @@ fn check_signing_certificate(
     Ok(())
 }
 
-/// Extract `producedAt` (GeneralizedTime) from an already-authenticated DER `OCSPResponse`.
-fn extract_ocsp_latest_time_unix(ocsp_der: &[u8]) -> Option<u64> {
-    // Scan bounded DER structure inside ResponseData for the first GeneralizedTime (0x18),
-    // which is `producedAt` (RFC 6960 §4.2.1). Since the OCSP response has already been
-    // cryptographically verified by `certval`, we only read its encoded timestamp.
-    fn scan(mut slice: &[u8], depth: usize) -> Option<u64> {
-        if depth > 12 {
-            return None;
-        }
-        while !slice.is_empty() {
-            let &tag = slice.first()?;
-            let &len_byte = slice.get(1)?;
-            let (len, header_len) = if len_byte < 0x80 {
-                (usize::from(len_byte), 2usize)
-            } else {
-                let count = usize::from(len_byte & 0x7F);
-                if count == 0 || count > 4 {
-                    return None;
-                }
-                let mut val = 0usize;
-                for &b in slice.get(2..2 + count)? {
-                    val = val.checked_shl(8)?.checked_add(usize::from(b))?;
-                }
-                (val, 2 + count)
-            };
-            let end = header_len.checked_add(len)?;
-            let value = slice.get(header_len..end)?;
-            if tag == 0x18
-                && let Ok(gt) = x509_cert::der::asn1::GeneralizedTime::from_der(slice.get(..end)?)
-            {
-                return Some(gt.to_unix_duration().as_secs());
-            }
-            if ((tag & 0x20) != 0 || tag == 0x04)
-                && let Some(ts) = scan(value, depth + 1)
-            {
-                return Some(ts);
-            }
-            slice = slice.get(end..)?;
-        }
-        None
+/// Structurally parse an already-authenticated DER `OCSPResponse` -> `BasicOCSPResponse` ->
+/// `tbsResponseData` and return `(producedAt, thisUpdate)` for the `SingleResponse` covering
+/// `leaf` issued by `leaf_issuer`.
+fn extract_ocsp_freshness_times(
+    ocsp_der: &[u8],
+    leaf: &PDVCertificate,
+    leaf_issuer: &dyn SubjectNameAndKey,
+) -> Option<(u64, u64)> {
+    let response = certval::ocsp::OcspResponse::from_der(ocsp_der).ok()?;
+    if response.response_status != certval::ocsp::OcspResponseStatus::Successful {
+        return None;
     }
-    scan(ocsp_der, 0)
+    let rb = response.response_bytes.as_ref()?;
+    if rb.response_type != ID_PKIX_OCSP_BASIC {
+        return None;
+    }
+    let basic = certval::ocsp::BasicOcspResponse::from_der(rb.response.as_bytes()).ok()?;
+    let produced_at = basic
+        .tbs_response_data
+        .produced_at
+        .0
+        .to_unix_duration()
+        .as_secs();
+    let leaf_serial = leaf.decoded().tbs_certificate().serial_number();
+    let single = basic
+        .tbs_response_data
+        .responses
+        .iter()
+        .find(|sr| certval::cert_id_match(&sr.cert_id, leaf_serial, leaf_issuer))?;
+    let this_update = single.this_update.0.to_unix_duration().as_secs();
+    Some((produced_at, this_update))
 }
 
 #[cfg(feature = "experimental-pqc")]
@@ -1286,4 +1331,297 @@ fn check_input_sizes(options: &CertificateValidationOptions) -> Result<(), Trust
 
 fn invalid_input(message: impl Into<String>) -> TrustError {
     TrustError::CertificateValidation(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::ecdsa::{DerSignature, SigningKey, signature::Signer};
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xFF {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn seq(items: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = items.iter().flat_map(|v| v.iter().copied()).collect();
+        tlv(0x30, &body)
+    }
+
+    fn set(items: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = items.iter().flat_map(|v| v.iter().copied()).collect();
+        tlv(0x31, &body)
+    }
+
+    fn oid(bytes: &[u8]) -> Vec<u8> {
+        tlv(0x06, bytes)
+    }
+
+    fn bitstr(bytes: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(1 + bytes.len());
+        body.push(0);
+        body.extend_from_slice(bytes);
+        tlv(0x03, &body)
+    }
+
+    fn cn_name(cn: &str) -> Vec<u8> {
+        seq(&[set(&[seq(&[
+            oid(&[0x55, 0x04, 0x03]),
+            tlv(0x0C, cn.as_bytes()),
+        ])])])
+    }
+
+    fn issue_p256_cert(
+        serial: u8,
+        issuer_cn: &str,
+        subject_cn: &str,
+        subject_key: &SigningKey,
+        issuer_key: &SigningKey,
+        is_ca: bool,
+    ) -> Vec<u8> {
+        let sig_alg = seq(&[oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
+        let ec_alg = seq(&[
+            oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
+            oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
+        ]);
+        let pub_pt = subject_key.verifying_key().to_sec1_point(false);
+        let spki = seq(&[ec_alg, bitstr(pub_pt.as_bytes())]);
+
+        let bc_val = if is_ca {
+            seq(&[tlv(0x01, &[0xFF])])
+        } else {
+            seq(&[])
+        };
+        let ext_bc = seq(&[
+            oid(&[0x55, 0x1D, 0x13]),
+            tlv(0x01, &[0xFF]),
+            tlv(0x04, &bc_val),
+        ]);
+        let ku_bits = if is_ca {
+            vec![0x01, 0x06]
+        } else {
+            vec![0x07, 0x80]
+        };
+        let ext_ku = seq(&[
+            oid(&[0x55, 0x1D, 0x0F]),
+            tlv(0x01, &[0xFF]),
+            tlv(0x04, &tlv(0x03, &ku_bits)),
+        ]);
+        let mut exts = vec![ext_bc, ext_ku];
+        if !is_ca {
+            let eku = seq(&[oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x24])]);
+            exts.push(seq(&[oid(&[0x55, 0x1D, 0x25]), tlv(0x04, &eku)]));
+        }
+        let tbs = seq(&[
+            tlv(0xA0, &tlv(0x02, &[2])),
+            tlv(0x02, &[serial]),
+            sig_alg.clone(),
+            cn_name(issuer_cn),
+            seq(&[tlv(0x17, b"250101000000Z"), tlv(0x17, b"301231235959Z")]),
+            cn_name(subject_cn),
+            spki,
+            tlv(0xA3, &seq(&exts)),
+        ]);
+        let sig: DerSignature = issuer_key.sign(&tbs);
+        seq(&[tbs, sig_alg, bitstr(sig.as_bytes())])
+    }
+
+    fn build_crl(
+        issuer_cn: &str,
+        this_update: &[u8],
+        next_update: &[u8],
+        signing_key: &SigningKey,
+    ) -> Vec<u8> {
+        let sig_alg = seq(&[oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
+        let tbs = seq(&[
+            tlv(0x02, &[1]),
+            sig_alg.clone(),
+            cn_name(issuer_cn),
+            tlv(0x17, this_update),
+            tlv(0x17, next_update),
+        ]);
+        let sig: DerSignature = signing_key.sign(&tbs);
+        seq(&[tbs, sig_alg, bitstr(sig.as_bytes())])
+    }
+
+    #[test]
+    fn forged_embedded_crl_cannot_satisfy_revocation_freshness() {
+        let ca_key = SigningKey::from_bytes(&[0x91u8; 32].into()).expect("ca");
+        let leaf_key = SigningKey::from_bytes(&[0x92u8; 32].into()).expect("leaf");
+        let attacker_key = SigningKey::from_bytes(&[0x93u8; 32].into()).expect("attacker");
+
+        let ca_cert = issue_p256_cert(
+            1,
+            "Freshness Test CA",
+            "Freshness Test CA",
+            &ca_key,
+            &ca_key,
+            true,
+        );
+        let leaf_cert = issue_p256_cert(
+            2,
+            "Freshness Test CA",
+            "Leaf Signer",
+            &leaf_key,
+            &ca_key,
+            false,
+        );
+
+        // Eval time: 2026-06-05T12:00:00Z
+        let eval_time = crate::parse_iso8601_utc_unix("2026-06-05T12:00:00Z").expect("ts");
+        // Legitimate CA CRL is 48 hours old (stale vs 24h max_age), though still within nextUpdate.
+        let stale_legit_crl = build_crl(
+            "Freshness Test CA",
+            b"260603120000Z",
+            b"260612120000Z",
+            &ca_key,
+        );
+        // Attacker injects an unauthenticated CRL with same issuer DN and fresh thisUpdate (1h old).
+        let forged_fresh_crl = build_crl(
+            "Freshness Test CA",
+            b"260605110000Z",
+            b"260612120000Z",
+            &attacker_key,
+        );
+
+        let mut opts = CertificateValidationOptions::new(eval_time, vec![ca_cert.clone()]);
+        opts.require_revocation = true;
+        opts.revocation_freshness_max_age_seconds = Some(86_400);
+        opts.crls = vec![stale_legit_crl.clone()];
+        let validator = CertificateValidator::new(&opts)
+            .expect("validator")
+            .with_embedded_ltv(&[], &[forged_fresh_crl], &[]);
+
+        let rep = validator.validate_signer(&leaf_cert, &[]);
+        assert_eq!(rep.status, CertificatePathStatus::Validated);
+        assert_eq!(rep.revocation, RevocationStatus::Unknown);
+
+        // A legitimately CA-signed fresh CRL passes freshness.
+        let real_fresh_crl = build_crl(
+            "Freshness Test CA",
+            b"260605110000Z",
+            b"260612120000Z",
+            &ca_key,
+        );
+        let validator_ok = CertificateValidator::new(&opts)
+            .expect("validator")
+            .with_embedded_ltv(&[], &[real_fresh_crl], &[]);
+        assert_eq!(
+            validator_ok.validate_signer(&leaf_cert, &[]).revocation,
+            RevocationStatus::Good
+        );
+
+        // A legitimately CA-signed CRL with a future thisUpdate must NOT satisfy freshness.
+        let future_crl = build_crl(
+            "Freshness Test CA",
+            b"260605130000Z",
+            b"260612120000Z",
+            &ca_key,
+        );
+        let validator_future = CertificateValidator::new(&opts)
+            .expect("validator")
+            .with_embedded_ltv(&[], &[future_crl], &[]);
+        assert_eq!(
+            validator_future.validate_signer(&leaf_cert, &[]).revocation,
+            RevocationStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn ocsp_freshness_parses_structurally_and_rejects_future_timestamps() {
+        let ca_key = SigningKey::from_bytes(&[0xA1u8; 32].into()).expect("ca");
+        let leaf_key = SigningKey::from_bytes(&[0xA2u8; 32].into()).expect("leaf");
+        let ca_cert_der =
+            issue_p256_cert(1, "OCSP Test CA", "OCSP Test CA", &ca_key, &ca_key, true);
+        let leaf_cert_der =
+            issue_p256_cert(2, "OCSP Test CA", "OCSP Leaf", &leaf_key, &ca_key, false);
+
+        let ca_cert = Certificate::from_der(&ca_cert_der).expect("ca cert");
+        let leaf_pdv = PDVCertificate::try_from(leaf_cert_der.as_slice()).expect("leaf pdv");
+        let ca_pdv = PDVCertificate::try_from(ca_cert_der.as_slice()).expect("ca pdv");
+
+        // Build CertID (SHA-256 of issuer DN, SHA-256 of issuer SPKI key bits, leaf serial = 2).
+        let issuer_name_hash =
+            Sha256::digest(ca_cert.tbs_certificate().subject().to_der().expect("dn"));
+        let issuer_key_hash = Sha256::digest(
+            ca_cert
+                .tbs_certificate()
+                .subject_public_key_info()
+                .subject_public_key
+                .raw_bytes(),
+        );
+        let sha256_alg = seq(&[
+            oid(&[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]),
+            tlv(0x05, &[]),
+        ]);
+        let cert_id = seq(&[
+            sha256_alg,
+            tlv(0x04, &issuer_name_hash),
+            tlv(0x04, &issuer_key_hash),
+            tlv(0x02, &[2]),
+        ]);
+
+        // Build ResponderID::ByName containing a decoy 0x18 GeneralizedTime attribute BEFORE producedAt!
+        let decoy_responder_name = seq(&[set(&[seq(&[
+            oid(&[0x55, 0x04, 0x03]),
+            tlv(0x18, b"20260605115900Z"), // decoy fresh GeneralizedTime inside ResponderID!
+        ])])]);
+
+        let build_ocsp = |produced_at: &[u8], this_update: &[u8]| -> Vec<u8> {
+            let single = seq(&[
+                cert_id.clone(),
+                vec![0x80, 0x00], // good [0] IMPLICIT NULL
+                tlv(0x18, this_update),
+            ]);
+            let tbs_resp = seq(&[
+                tlv(0xA1, &decoy_responder_name),
+                tlv(0x18, produced_at),
+                seq(&[single]),
+            ]);
+            let sig_alg = seq(&[oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
+            let sig: DerSignature = ca_key.sign(&tbs_resp);
+            let basic = seq(&[tbs_resp, sig_alg, bitstr(sig.as_bytes())]);
+            let resp_bytes = seq(&[
+                oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01]),
+                tlv(0x04, &basic),
+            ]);
+            seq(&[tlv(0x0A, &[0x00]), tlv(0xA0, &resp_bytes)])
+        };
+
+        // 1. Structural parser must ignore the decoy 0x18 inside ResponderID and return actual producedAt/thisUpdate.
+        let stale_ocsp = build_ocsp(b"20260603100000Z", b"20260603090000Z");
+        let (prod, this_upd) =
+            extract_ocsp_freshness_times(&stale_ocsp, &leaf_pdv, ca_pdv.decoded())
+                .expect("parse OCSP");
+        assert_eq!(
+            prod,
+            crate::parse_iso8601_utc_unix("2026-06-03T10:00:00Z").expect("ts")
+        );
+        assert_eq!(
+            this_upd,
+            crate::parse_iso8601_utc_unix("2026-06-03T09:00:00Z").expect("ts")
+        );
+
+        // 2. Future producedAt must NOT saturate to age 0 and pass freshness.
+        let eval_time = crate::parse_iso8601_utc_unix("2026-06-05T12:00:00Z").expect("ts");
+        let future_ocsp = build_ocsp(b"20260605130000Z", b"20260605110000Z");
+        let mut opts = CertificateValidationOptions::new(eval_time, vec![ca_cert_der]);
+        opts.require_revocation = true;
+        opts.revocation_freshness_max_age_seconds = Some(86_400);
+        opts.ocsp_responses = vec![future_ocsp];
+        let validator = CertificateValidator::new(&opts).expect("validator");
+        let report = validator.validate_signer(&leaf_cert_der, &[]);
+        assert_eq!(report.revocation, RevocationStatus::Unknown);
+    }
 }

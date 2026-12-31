@@ -1383,11 +1383,11 @@ pub struct LotlPivotReport {
 ///
 /// Each step must:
 /// 1. Be a verified LOTL (`is_lotl() == true`).
-/// 2. Be signed by a certificate present in the currently authorized LOTL signer set.
-/// 3. Have a non-decreasing `sequence_number` (preventing rollback attacks).
-/// 4. For intermediate pivots, update the authorized signer set from its own self-pointer
-///    (`PointersToOtherTSL` entry whose `tsl_type` indicates LOTL or whose territory is `"EU"`
-///    and `tsl_location` matches the LOTL).
+/// 2. Match `step.lotl.verification_meta().signer_cert_sha256` with `sha256_hex(&step.signer_cert_der)`.
+/// 3. Be signed by a certificate present in the currently authorized LOTL signer set.
+/// 4. Have a non-decreasing `sequence_number` (preventing rollback attacks, including `Some -> None`).
+/// 5. For intermediate pivots, update the authorized signer set from its own self-pointer
+///    (`PointersToOtherTSL` entry whose `tsl_type` indicates a LOTL).
 pub fn verify_lotl_pivot_chain(
     initial_authorized_signer_ders: &[Vec<u8>],
     steps: &[LotlPivotStep],
@@ -1413,37 +1413,44 @@ pub fn verify_lotl_pivot_chain(
                 "LOTL pivot step #{idx} does not declare a LOTL TSLType"
             )));
         }
+        let step_signer_sha256 = sha256_hex(&step.signer_cert_der);
+        if step.lotl.verification_meta().signer_cert_sha256.as_deref()
+            != Some(step_signer_sha256.as_str())
+        {
+            return Err(TrustError::CertificateValidation(format!(
+                "LOTL pivot step #{idx} signer certificate does not match verified signature metadata"
+            )));
+        }
         if !authorized.iter().any(|cert| cert == &step.signer_cert_der) {
             return Err(TrustError::CertificateValidation(format!(
                 "LOTL pivot step #{idx} signer certificate is not in the authorized signer set"
             )));
         }
-        if let (Some(prev), Some(curr)) = (prev_seq, snap.sequence_number)
-            && curr < prev
-        {
-            return Err(TrustError::CertificateValidation(format!(
-                "LOTL sequence number rollback detected at step #{idx} ({curr} < {prev})"
-            )));
-        }
-        if let Some(curr) = snap.sequence_number {
-            prev_seq = Some(curr);
+        match (prev_seq, snap.sequence_number) {
+            (Some(prev), Some(curr)) if curr < prev => {
+                return Err(TrustError::CertificateValidation(format!(
+                    "LOTL sequence number rollback detected at step #{idx} ({curr} < {prev})"
+                )));
+            }
+            (Some(prev), None) => {
+                return Err(TrustError::CertificateValidation(format!(
+                    "LOTL sequence number rollback detected at step #{idx} (missing sequence number after {prev})"
+                )));
+            }
+            (_, Some(curr)) => {
+                prev_seq = Some(curr);
+            }
+            (None, None) => {}
         }
 
-        // Advance authorized LOTL signer set from the self-referential LOTL pointer if present.
+        // Advance authorized LOTL signer set strictly from pointers whose TSLType declares a LOTL.
         let next_lotl_signers: Vec<Vec<u8>> = snap
             .pointers
             .iter()
             .filter(|ptr| {
-                let type_is_lotl = ptr
-                    .tsl_type
+                ptr.tsl_type
                     .as_deref()
-                    .is_some_and(|t| t.to_ascii_lowercase().contains("listofthelists"));
-                let loc_is_lotl = ptr.tsl_location.to_ascii_lowercase().contains("lotl");
-                let territory_matches = ptr
-                    .territory
-                    .as_deref()
-                    .is_some_and(|t| Some(t) == snap.territory.as_deref());
-                type_is_lotl || (territory_matches && loc_is_lotl)
+                    .is_some_and(|t| t.to_ascii_lowercase().contains("listofthelists"))
             })
             .flat_map(|ptr| ptr.signer_cert_ders.iter().cloned())
             .collect();
@@ -1466,7 +1473,7 @@ pub fn verify_lotl_pivot_chain(
 #[derive(Debug, Clone, Default)]
 pub struct TrustListPool {
     lists: Vec<VerifiedTrustList>,
-    /// Index from `(territory, tsl_type)` to position in `lists` for monotonic sequence checks.
+    /// Index from normalized `(territory, tsl_type)` to position in `lists` for monotonic sequence checks.
     key_index: HashMap<(String, String), usize>,
     /// Index from lowercase hex certificate SHA-256 to `(list_idx, service_idx)`.
     cert_sha256_index: HashMap<String, Vec<(usize, usize)>>,
@@ -1480,29 +1487,42 @@ impl TrustListPool {
 
     /// Insert or update a [`VerifiedTrustList`] in the pool.
     ///
-    /// Enforces monotonic `sequence_number` per `(territory, tsl_type)` key to prevent
+    /// Enforces monotonic `sequence_number` per normalized `(territory, tsl_type)` key to prevent
     /// stale list replay / rollback attacks.
     pub fn insert_or_update(&mut self, list: VerifiedTrustList) -> Result<(), TrustError> {
         let key = (
             list.snapshot()
                 .territory
-                .clone()
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_uppercase)
                 .unwrap_or_else(|| "UNKNOWN".to_owned()),
             list.snapshot()
                 .tsl_type
-                .clone()
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
                 .unwrap_or_else(|| "generic".to_owned()),
         );
         if let Some(&existing_idx) = self.key_index.get(&key) {
             let existing_seq = self.lists[existing_idx].snapshot().sequence_number;
             let new_seq = list.snapshot().sequence_number;
-            if let (Some(old), Some(new)) = (existing_seq, new_seq)
-                && new < old
-            {
-                return Err(TrustError::CertificateValidation(format!(
-                    "trust list rollback rejected for {}/{}: sequence {new} < {old}",
-                    key.0, key.1
-                )));
+            match (existing_seq, new_seq) {
+                (Some(old), Some(new)) if new < old => {
+                    return Err(TrustError::CertificateValidation(format!(
+                        "trust list rollback rejected for {}/{}: sequence {new} < {old}",
+                        key.0, key.1
+                    )));
+                }
+                (Some(old), None) => {
+                    return Err(TrustError::CertificateValidation(format!(
+                        "trust list rollback rejected for {}/{}: missing sequence number after {old}",
+                        key.0, key.1
+                    )));
+                }
+                _ => {}
             }
             self.lists[existing_idx] = list;
             self.rebuild_cert_index();
@@ -2122,9 +2142,15 @@ mod tests {
             ..TrustListSnapshot::default()
         };
 
-        let meta = TrustListVerificationMeta {
+        let pivot_meta = TrustListVerificationMeta {
             signature_format: "xades-enveloped-b-b".into(),
-            signer_cert_sha256: None,
+            signer_cert_sha256: Some(sha256_hex(&oj_cert)),
+            verified_at_unix: now,
+            source_url: Some(EU_LOTL_URL.into()),
+        };
+        let current_meta = TrustListVerificationMeta {
+            signature_format: "xades-enveloped-b-b".into(),
+            signer_cert_sha256: Some(sha256_hex(&rotated_cert)),
             verified_at_unix: now,
             source_url: Some(EU_LOTL_URL.into()),
         };
@@ -2132,12 +2158,12 @@ mod tests {
             std::slice::from_ref(&oj_cert),
             &[
                 LotlPivotStep {
-                    lotl: VerifiedTrustList::from_verified_signature(pivot_snap, meta.clone())
+                    lotl: VerifiedTrustList::from_verified_signature(pivot_snap, pivot_meta)
                         .expect("pivot"),
                     signer_cert_der: oj_cert.clone(),
                 },
                 LotlPivotStep {
-                    lotl: VerifiedTrustList::from_verified_signature(current_snap, meta)
+                    lotl: VerifiedTrustList::from_verified_signature(current_snap, current_meta)
                         .expect("current"),
                     signer_cert_der: rotated_cert.clone(),
                 },
@@ -2147,5 +2173,135 @@ mod tests {
         assert_eq!(report.hops_verified, 2);
         assert_eq!(report.final_sequence_number, Some(411));
         assert_eq!(report.pointer_count, 1);
+    }
+
+    #[test]
+    fn rejects_lotl_pivot_signer_mismatch_non_lotl_pointer_and_sequence_drop() {
+        let oj_cert = vec![0x30, 0x01, 0x01];
+        let decoy_cert = vec![0x30, 0x02, 0x02];
+        let now = parse_iso8601_utc_unix("2026-06-01T00:00:00Z").expect("ts");
+
+        let make_lotl = |seq: Option<u64>, ptrs: Vec<TrustListPointer>| TrustListSnapshot {
+            tsl_version: Some("6".into()),
+            sequence_number: seq,
+            tsl_type: Some(ETSI_TSL_TYPE_EU_LOTL.into()),
+            territory: Some("EU".into()),
+            issue_date: Some("2026-05-01T00:00:00Z".into()),
+            next_update: Some("2026-11-01T00:00:00Z".into()),
+            pointers: ptrs,
+            ..TrustListSnapshot::default()
+        };
+        let make_meta = |signer_sha: Option<String>| TrustListVerificationMeta {
+            signature_format: "xades-enveloped-b-b".into(),
+            signer_cert_sha256: signer_sha,
+            verified_at_unix: now,
+            source_url: Some(EU_LOTL_URL.into()),
+        };
+
+        // 1. Missing or mismatched signer_cert_sha256 must be rejected.
+        let unpinned_lotl = VerifiedTrustList::from_verified_signature(
+            make_lotl(Some(10), vec![]),
+            make_meta(None),
+        )
+        .expect("lotl");
+        assert!(
+            verify_lotl_pivot_chain(
+                std::slice::from_ref(&oj_cert),
+                &[LotlPivotStep {
+                    lotl: unpinned_lotl,
+                    signer_cert_der: oj_cert.clone(),
+                }]
+            )
+            .is_err()
+        );
+        let mismatched_lotl = VerifiedTrustList::from_verified_signature(
+            make_lotl(Some(10), vec![]),
+            make_meta(Some(sha256_hex(&decoy_cert))),
+        )
+        .expect("lotl");
+        assert!(
+            verify_lotl_pivot_chain(
+                std::slice::from_ref(&oj_cert),
+                &[LotlPivotStep {
+                    lotl: mismatched_lotl,
+                    signer_cert_der: oj_cert.clone(),
+                }]
+            )
+            .is_err()
+        );
+
+        // 2. Pointer whose URL contains "lotl" without LOTL tsl_type must NOT rotate signers.
+        let mut fake_ptr = TrustListPointer::new("https://evil.example/eu-lotl-decoy.xml");
+        fake_ptr.territory = Some("EU".into());
+        fake_ptr.tsl_type = Some(ETSI_TSL_TYPE_EU_GENERIC.into());
+        fake_ptr.signer_cert_ders = vec![decoy_cert.clone()];
+        let step0 = LotlPivotStep {
+            lotl: VerifiedTrustList::from_verified_signature(
+                make_lotl(Some(10), vec![fake_ptr]),
+                make_meta(Some(sha256_hex(&oj_cert))),
+            )
+            .expect("step0"),
+            signer_cert_der: oj_cert.clone(),
+        };
+        let step1_decoy = LotlPivotStep {
+            lotl: VerifiedTrustList::from_verified_signature(
+                make_lotl(Some(11), vec![]),
+                make_meta(Some(sha256_hex(&decoy_cert))),
+            )
+            .expect("step1"),
+            signer_cert_der: decoy_cert,
+        };
+        assert!(
+            verify_lotl_pivot_chain(
+                std::slice::from_ref(&oj_cert),
+                &[step0.clone(), step1_decoy]
+            )
+            .is_err()
+        );
+
+        // 3. Sequence number drop from Some(10) to None must be rejected in pivot chain.
+        let step1_none = LotlPivotStep {
+            lotl: VerifiedTrustList::from_verified_signature(
+                make_lotl(None, vec![]),
+                make_meta(Some(sha256_hex(&oj_cert))),
+            )
+            .expect("step1 none"),
+            signer_cert_der: oj_cert.clone(),
+        };
+        assert!(
+            verify_lotl_pivot_chain(std::slice::from_ref(&oj_cert), &[step0, step1_none]).is_err()
+        );
+
+        // 4. TrustListPool must reject Some->None rollback and case/whitespace territory bypasses.
+        let mut pool = TrustListPool::new();
+        let make_tl = |territory: &str, tsl_type: &str, seq: Option<u64>| {
+            let snap = TrustListSnapshot {
+                tsl_version: Some("6".into()),
+                sequence_number: seq,
+                tsl_type: Some(tsl_type.into()),
+                territory: Some(territory.into()),
+                issue_date: Some("2026-05-01T00:00:00Z".into()),
+                next_update: Some("2026-11-01T00:00:00Z".into()),
+                ..TrustListSnapshot::default()
+            };
+            VerifiedTrustList::from_verified_signature(snap, make_meta(Some("aa".repeat(32))))
+                .expect("tl")
+        };
+        pool.insert_or_update(make_tl("DE", ETSI_TSL_TYPE_EU_GENERIC, Some(50)))
+            .expect("insert 50");
+        // Lowercase + whitespace territory with older sequence must be rejected!
+        assert!(
+            pool.insert_or_update(make_tl(
+                " de ",
+                &ETSI_TSL_TYPE_EU_GENERIC.to_ascii_lowercase(),
+                Some(49)
+            ))
+            .is_err()
+        );
+        // Dropping sequence number from Some(50) to None must be rejected!
+        assert!(
+            pool.insert_or_update(make_tl("DE", ETSI_TSL_TYPE_EU_GENERIC, None))
+                .is_err()
+        );
     }
 }

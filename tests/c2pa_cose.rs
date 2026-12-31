@@ -702,3 +702,159 @@ fn c2pa_cose_sign1_es256_detached_sigtst2_rvals_and_tamper_e2e() {
     assert_eq!(tampered.integrity, SignatureCheck::Mismatch);
     assert_eq!(tampered.signer_trust, SignerTrust::NotEvaluated);
 }
+
+#[test]
+fn c2pa_cose_sigtst_rejects_raw_payload_timestamp_fallback() {
+    let eval_time = parse_iso8601_utc_unix("2026-06-01T12:00:00Z").expect("ts");
+    let root_key = SigningKey::from_bytes(&[0x91u8; 32].into()).expect("root");
+    let leaf_key = SigningKey::from_bytes(&[0x92u8; 32].into()).expect("leaf");
+    let tsa_root_key = SigningKey::from_bytes(&[0x93u8; 32].into()).expect("tsa root");
+    let tsa_key = SigningKey::from_bytes(&[0x94u8; 32].into()).expect("tsa");
+
+    let root_cert = issue_p256_cert(
+        1,
+        "C2PA SigTst Root",
+        "C2PA SigTst Root",
+        &root_key,
+        &root_key,
+        true,
+        vec![],
+    );
+    let leaf_cert = issue_p256_cert(
+        2,
+        "C2PA SigTst Root",
+        "C2PA SigTst Leaf",
+        &leaf_key,
+        &root_key,
+        false,
+        build_c2pa_full_claim_signer_exts(),
+    );
+    let tsa_root_cert = issue_p256_cert(
+        3,
+        "C2PA SigTst TSA Root",
+        "C2PA SigTst TSA Root",
+        &tsa_root_key,
+        &tsa_root_key,
+        true,
+        vec![],
+    );
+    let tsa_eku = der_seq(&[
+        der_oid(&[0x55, 0x1D, 0x25]),
+        der_tlv(0x01, &[0xFF]),
+        der_tlv(
+            0x04,
+            &der_seq(&[der_oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08])]),
+        ),
+    ]);
+    let tsa_cert = issue_p256_cert(
+        4,
+        "C2PA SigTst TSA Root",
+        "C2PA SigTst TSU",
+        &tsa_key,
+        &tsa_root_key,
+        false,
+        vec![tsa_eku],
+    );
+
+    let mut pool = TrustListPool::new();
+    load_c2pa_trust_lists_into_pool(
+        &mut pool,
+        der_to_pem(&root_cert).as_bytes(),
+        Some(der_to_pem(&tsa_root_cert).as_bytes()),
+        eval_time,
+        None,
+    )
+    .expect("load lists");
+
+    let mut protected_map = Vec::new();
+    cbor_head(5, 2, &mut protected_map);
+    cbor_head(0, 1, &mut protected_map);
+    cbor_neg_int(-7, &mut protected_map);
+    cbor_head(0, 33, &mut protected_map);
+    cbor_bstr(&leaf_cert, &mut protected_map);
+
+    let claim_payload = b"raw-claim-payload-bytes";
+    let sig_structure = build_cose_sign1_tbs(&protected_map, b"", claim_payload);
+    let raw_sig: P1363Signature = leaf_key.sign(&sig_structure);
+    let raw_sig_bytes = raw_sig.to_bytes();
+
+    let tsa_crl = build_empty_p256_crl("C2PA SigTst TSA Root", &tsa_root_key);
+    let build_cose_with_sigtst = |tst_der: &[u8]| -> Vec<u8> {
+        let mut unprot = Vec::new();
+        cbor_head(5, 2, &mut unprot);
+        cbor_tstr("sigTst", &mut unprot);
+        cbor_head(5, 1, &mut unprot);
+        cbor_tstr("tstTokens", &mut unprot);
+        cbor_head(4, 1, &mut unprot);
+        cbor_head(5, 1, &mut unprot);
+        cbor_tstr("val", &mut unprot);
+        cbor_bstr(tst_der, &mut unprot);
+        cbor_tstr("rVals", &mut unprot);
+        cbor_head(5, 1, &mut unprot);
+        cbor_tstr("crlVals", &mut unprot);
+        cbor_head(4, 1, &mut unprot);
+        cbor_bstr(&tsa_crl, &mut unprot);
+
+        let mut cose = Vec::new();
+        cbor_head(6, 18, &mut cose);
+        cbor_head(4, 4, &mut cose);
+        cbor_bstr(&protected_map, &mut cose);
+        cose.extend_from_slice(&unprot);
+        cose.push(0xF6);
+        cbor_bstr(&raw_sig_bytes, &mut cose);
+        cose
+    };
+
+    let opts = VerifyOptions::from_trust_list_pool(&pool, eval_time).with_c2pa_defaults();
+    let (signer_val, tsa_val) = opts.build_validators().expect("validators");
+    let validation = SignatureValidation {
+        signer: signer_val.as_ref(),
+        tsa: tsa_val.as_ref(),
+    };
+
+    // 1. A sigTst timestamping only the raw payload (not Sig_structure) MUST fail with Mismatch
+    //    and MUST NOT yield a trusted PoE interval.
+    let payload_only_tst = build_rfc3161_token(
+        claim_payload,
+        &tsa_cert,
+        &tsa_key,
+        "C2PA SigTst TSA Root",
+        4,
+    );
+    let rep_payload = verify_cose_sign1(
+        &build_cose_with_sigtst(&payload_only_tst),
+        Some(claim_payload),
+        b"",
+        validation,
+        Some(C2paCertRole::ClaimSigner),
+        None,
+        None,
+    )
+    .expect("verify");
+    assert_eq!(rep_payload.integrity, SignatureCheck::Match);
+    assert_eq!(rep_payload.timestamps.len(), 1);
+    assert_eq!(rep_payload.timestamps[0].check, SignatureCheck::Mismatch);
+    assert!(rep_payload.timestamps[0].trusted_interval().is_none());
+    assert!(rep_payload.historical_certificate_path.is_none());
+
+    // 2. A sigTst timestamping Sig_structure verifies as Match.
+    let sig_struct_tst = build_rfc3161_token(
+        &sig_structure,
+        &tsa_cert,
+        &tsa_key,
+        "C2PA SigTst TSA Root",
+        4,
+    );
+    let rep_sig_struct = verify_cose_sign1(
+        &build_cose_with_sigtst(&sig_struct_tst),
+        Some(claim_payload),
+        b"",
+        validation,
+        Some(C2paCertRole::ClaimSigner),
+        None,
+        None,
+    )
+    .expect("verify");
+    assert_eq!(rep_sig_struct.timestamps[0].check, SignatureCheck::Match);
+    assert!(rep_sig_struct.timestamps[0].trusted_interval().is_some());
+}

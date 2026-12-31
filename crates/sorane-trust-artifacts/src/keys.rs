@@ -378,34 +378,26 @@ fn inspect_ssh(text: &str, byte_size: usize) -> Option<Vec<ArtifactObject>> {
 }
 
 fn read_ssh_string<'a>(buf: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
-    if *cursor + 4 > buf.len() {
-        return None;
-    }
-    let len = u32::from_be_bytes(buf[*cursor..*cursor + 4].try_into().ok()?) as usize;
-    *cursor += 4;
-    if *cursor + len > buf.len() {
-        return None;
-    }
-    let slice = &buf[*cursor..*cursor + len];
-    *cursor += len;
+    let header_end = cursor.checked_add(4)?;
+    let len_bytes: [u8; 4] = buf.get(*cursor..header_end)?.try_into().ok()?;
+    let len = usize::try_from(u32::from_be_bytes(len_bytes)).ok()?;
+    let end = header_end.checked_add(len)?;
+    let slice = buf.get(header_end..end)?;
+    *cursor = end;
     Some(slice)
 }
 
 fn read_ssh_u32(buf: &[u8], cursor: &mut usize) -> Option<u32> {
-    if *cursor + 4 > buf.len() {
-        return None;
-    }
-    let v = u32::from_be_bytes(buf[*cursor..*cursor + 4].try_into().ok()?);
-    *cursor += 4;
+    let end = cursor.checked_add(4)?;
+    let v = u32::from_be_bytes(buf.get(*cursor..end)?.try_into().ok()?);
+    *cursor = end;
     Some(v)
 }
 
 fn read_ssh_u64(buf: &[u8], cursor: &mut usize) -> Option<u64> {
-    if *cursor + 8 > buf.len() {
-        return None;
-    }
-    let v = u64::from_be_bytes(buf[*cursor..*cursor + 8].try_into().ok()?);
-    *cursor += 8;
+    let end = cursor.checked_add(8)?;
+    let v = u64::from_be_bytes(buf.get(*cursor..end)?.try_into().ok()?);
+    *cursor = end;
     Some(v)
 }
 
@@ -700,4 +692,21 @@ fn format_ssh_time(secs: u64) -> String {
         "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02} UTC"
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssh_binary_readers_handle_max_length_and_cursor_without_overflow() {
+        let mut cursor = 0usize;
+        let max_len_buf = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x00, 0x01];
+        assert!(read_ssh_string(&max_len_buf, &mut cursor).is_none());
+
+        let mut near_max = usize::MAX - 2;
+        assert!(read_ssh_string(&max_len_buf, &mut near_max).is_none());
+        assert!(read_ssh_u32(&max_len_buf, &mut near_max).is_none());
+        assert!(read_ssh_u64(&max_len_buf, &mut near_max).is_none());
+    }
 }

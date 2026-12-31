@@ -5,7 +5,8 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-const MAX_ARMOR_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_ARMOR_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PARTIAL_CHUNKS: usize = 1024;
 
 /// Decoded ASCII-armored OpenPGP block.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +158,9 @@ pub fn decode_ascii_armor(input: &[u8]) -> Result<ArmorBlock, String> {
 
 /// Parse a sequence of binary OpenPGP packets (RFC 4880/9580 old/new format, including partial body).
 pub fn parse_openpgp_packets(data: &[u8]) -> Result<Vec<OpenPgpPacket>, String> {
+    if data.len() > MAX_ARMOR_BYTES {
+        return Err("OpenPGP packet input exceeds size limit".to_string());
+    }
     let mut pos = 0usize;
     let mut packets = Vec::new();
     while pos < data.len() {
@@ -171,57 +175,87 @@ pub fn parse_openpgp_packets(data: &[u8]) -> Result<Vec<OpenPgpPacket>, String> 
         let (tag, body) = if is_new {
             let tag = first & 0x3F;
             let mut body = Vec::new();
+            let mut partial_chunks = 0usize;
             loop {
-                if pos >= data.len() {
+                let Some(&l0) = data.get(pos) else {
                     return Err("truncated new-format OpenPGP packet length".to_string());
-                }
-                let l0 = data[pos];
+                };
                 pos += 1;
                 if l0 < 192 {
                     let len = l0 as usize;
-                    if pos + len > data.len() {
-                        return Err("truncated OpenPGP packet body".to_string());
+                    let end = pos
+                        .checked_add(len)
+                        .ok_or_else(|| "OpenPGP packet length overflow".to_string())?;
+                    let chunk = data
+                        .get(pos..end)
+                        .ok_or_else(|| "truncated OpenPGP packet body".to_string())?;
+                    if body.len().saturating_add(chunk.len()) > MAX_ARMOR_BYTES {
+                        return Err("OpenPGP packet body exceeds size limit".to_string());
                     }
-                    body.extend_from_slice(&data[pos..pos + len]);
-                    pos += len;
+                    body.extend_from_slice(chunk);
+                    pos = end;
                     break;
                 } else if l0 < 224 {
-                    if pos >= data.len() {
+                    let Some(&l1) = data.get(pos) else {
                         return Err("truncated 2-byte OpenPGP packet length".to_string());
-                    }
-                    let l1 = data[pos];
+                    };
                     pos += 1;
                     let len = (((l0 as usize) - 192) << 8) + (l1 as usize) + 192;
-                    if pos + len > data.len() {
-                        return Err("truncated OpenPGP packet body".to_string());
+                    let end = pos
+                        .checked_add(len)
+                        .ok_or_else(|| "OpenPGP packet length overflow".to_string())?;
+                    let chunk = data
+                        .get(pos..end)
+                        .ok_or_else(|| "truncated OpenPGP packet body".to_string())?;
+                    if body.len().saturating_add(chunk.len()) > MAX_ARMOR_BYTES {
+                        return Err("OpenPGP packet body exceeds size limit".to_string());
                     }
-                    body.extend_from_slice(&data[pos..pos + len]);
-                    pos += len;
+                    body.extend_from_slice(chunk);
+                    pos = end;
                     break;
                 } else if l0 == 255 {
-                    if pos + 4 > data.len() {
-                        return Err("truncated 5-byte OpenPGP packet length".to_string());
+                    let hdr_end = pos
+                        .checked_add(4)
+                        .ok_or_else(|| "OpenPGP packet length overflow".to_string())?;
+                    let len_bytes: [u8; 4] = data
+                        .get(pos..hdr_end)
+                        .ok_or_else(|| "truncated 5-byte OpenPGP packet length".to_string())?
+                        .try_into()
+                        .map_err(|_| "truncated 5-byte OpenPGP packet length".to_string())?;
+                    let len = usize::try_from(u32::from_be_bytes(len_bytes))
+                        .map_err(|_| "OpenPGP packet length overflow".to_string())?;
+                    pos = hdr_end;
+                    let end = pos
+                        .checked_add(len)
+                        .ok_or_else(|| "OpenPGP packet length overflow".to_string())?;
+                    let chunk = data
+                        .get(pos..end)
+                        .ok_or_else(|| "truncated OpenPGP packet body".to_string())?;
+                    if body.len().saturating_add(chunk.len()) > MAX_ARMOR_BYTES {
+                        return Err("OpenPGP packet body exceeds size limit".to_string());
                     }
-                    let len = u32::from_be_bytes([
-                        data[pos],
-                        data[pos + 1],
-                        data[pos + 2],
-                        data[pos + 3],
-                    ]) as usize;
-                    pos += 4;
-                    if pos + len > data.len() {
-                        return Err("truncated OpenPGP packet body".to_string());
-                    }
-                    body.extend_from_slice(&data[pos..pos + len]);
-                    pos += len;
+                    body.extend_from_slice(chunk);
+                    pos = end;
                     break;
                 } else {
-                    let len = 1usize << (l0 & 0x1F);
-                    if pos + len > data.len() {
-                        return Err("truncated partial-body OpenPGP packet".to_string());
+                    partial_chunks += 1;
+                    if partial_chunks > MAX_PARTIAL_CHUNKS {
+                        return Err("OpenPGP partial-body chunk limit exceeded".to_string());
                     }
-                    body.extend_from_slice(&data[pos..pos + len]);
-                    pos += len;
+                    let len = 1usize
+                        .checked_shl(u32::from(l0 & 0x1F))
+                        .ok_or_else(|| "OpenPGP partial-body length overflow".to_string())?;
+                    let end = pos
+                        .checked_add(len)
+                        .ok_or_else(|| "OpenPGP partial-body length overflow".to_string())?;
+                    let chunk = data
+                        .get(pos..end)
+                        .ok_or_else(|| "truncated partial-body OpenPGP packet".to_string())?;
+                    if body.len().saturating_add(chunk.len()) > MAX_ARMOR_BYTES {
+                        return Err("OpenPGP packet body exceeds size limit".to_string());
+                    }
+                    body.extend_from_slice(chunk);
+                    pos = end;
                 }
             }
             (tag, body)
@@ -230,41 +264,47 @@ pub fn parse_openpgp_packets(data: &[u8]) -> Result<Vec<OpenPgpPacket>, String> 
             let len_type = first & 0x03;
             let len = match len_type {
                 0 => {
-                    if pos >= data.len() {
+                    let Some(&l) = data.get(pos) else {
                         return Err("truncated old-format 1-byte length".to_string());
-                    }
-                    let l = data[pos] as usize;
+                    };
                     pos += 1;
-                    l
+                    l as usize
                 }
                 1 => {
-                    if pos + 2 > data.len() {
-                        return Err("truncated old-format 2-byte length".to_string());
-                    }
-                    let l = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
-                    pos += 2;
-                    l
+                    let hdr_end = pos
+                        .checked_add(2)
+                        .ok_or_else(|| "OpenPGP packet length overflow".to_string())?;
+                    let len_bytes: [u8; 2] = data
+                        .get(pos..hdr_end)
+                        .ok_or_else(|| "truncated old-format 2-byte length".to_string())?
+                        .try_into()
+                        .map_err(|_| "truncated old-format 2-byte length".to_string())?;
+                    pos = hdr_end;
+                    u16::from_be_bytes(len_bytes) as usize
                 }
                 2 => {
-                    if pos + 4 > data.len() {
-                        return Err("truncated old-format 4-byte length".to_string());
-                    }
-                    let l = u32::from_be_bytes([
-                        data[pos],
-                        data[pos + 1],
-                        data[pos + 2],
-                        data[pos + 3],
-                    ]) as usize;
-                    pos += 4;
-                    l
+                    let hdr_end = pos
+                        .checked_add(4)
+                        .ok_or_else(|| "OpenPGP packet length overflow".to_string())?;
+                    let len_bytes: [u8; 4] = data
+                        .get(pos..hdr_end)
+                        .ok_or_else(|| "truncated old-format 4-byte length".to_string())?
+                        .try_into()
+                        .map_err(|_| "truncated old-format 4-byte length".to_string())?;
+                    pos = hdr_end;
+                    usize::try_from(u32::from_be_bytes(len_bytes))
+                        .map_err(|_| "OpenPGP packet length overflow".to_string())?
                 }
-                _ => data.len() - pos,
+                _ => data.len().saturating_sub(pos),
             };
-            if pos + len > data.len() {
-                return Err("truncated old-format OpenPGP packet body".to_string());
-            }
-            let body = data[pos..pos + len].to_vec();
-            pos += len;
+            let end = pos
+                .checked_add(len)
+                .ok_or_else(|| "OpenPGP packet length overflow".to_string())?;
+            let body = data
+                .get(pos..end)
+                .ok_or_else(|| "truncated old-format OpenPGP packet body".to_string())?
+                .to_vec();
+            pos = end;
             (tag, body)
         };
         packets.push(OpenPgpPacket { tag, body });
@@ -294,6 +334,9 @@ pub fn openpgp_cipher_algo_name(algo: u8) -> &'static str {
 
 /// Inspect an OpenPGP message header without decrypting it.
 pub fn inspect_openpgp_message(input: &[u8]) -> Result<OpenPgpMessageSummary, String> {
+    if input.len() > MAX_ARMOR_BYTES {
+        return Err("OpenPGP input exceeds size limit".to_string());
+    }
     let raw = if let Ok(armor) = decode_ascii_armor(input) {
         armor.body
     } else {
@@ -365,4 +408,29 @@ fn hex_upper(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openpgp_packet_parser_rejects_max_lengths_and_oversized_inputs() {
+        // New-format 5-byte length = u32::MAX
+        let new_max = [0xC3u8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+        assert!(parse_openpgp_packets(&new_max).is_err());
+
+        // Old-format 4-byte length = u32::MAX
+        let old_max = [0x8Eu8, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
+        assert!(parse_openpgp_packets(&old_max).is_err());
+
+        // New-format partial-body max exponent (l0 = 254 -> 1 << 30)
+        let partial_max = [0xC3u8, 0xFE, 0x00];
+        assert!(parse_openpgp_packets(&partial_max).is_err());
+
+        // Upfront size limit
+        let oversized = vec![0xC3u8; MAX_ARMOR_BYTES + 1];
+        assert!(parse_openpgp_packets(&oversized).is_err());
+        assert!(inspect_openpgp_message(&oversized).is_err());
+    }
 }

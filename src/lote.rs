@@ -321,16 +321,20 @@ fn parse_lote_extensions(val: &Value) -> ServiceInformationExtensions {
     ext
 }
 
+const MAX_X509_CERTS_PER_IDENTITY: usize = 256;
+
 fn extract_digital_identities(val: &Value) -> (Vec<Vec<u8>>, Vec<ServiceDigitalIdentity>) {
     let mut ders = Vec::new();
+    let mut seen_hashes = std::collections::HashSet::new();
     let mut extras = Vec::new();
-    collect_identities_recursive(val, &mut ders, &mut extras, 0);
+    collect_identities_recursive(val, &mut ders, &mut seen_hashes, &mut extras, 0);
     (ders, extras)
 }
 
 fn collect_identities_recursive(
     val: &Value,
     ders: &mut Vec<Vec<u8>>,
+    seen_hashes: &mut std::collections::HashSet<[u8; 32]>,
     extras: &mut Vec<ServiceDigitalIdentity>,
     depth: usize,
 ) {
@@ -340,7 +344,7 @@ fn collect_identities_recursive(
     match val {
         Value::Array(arr) => {
             for item in arr {
-                collect_identities_recursive(item, ders, extras, depth + 1);
+                collect_identities_recursive(item, ders, seen_hashes, extras, depth + 1);
             }
         }
         Value::Object(map) => {
@@ -350,7 +354,7 @@ fn collect_identities_recursive(
                     || kl == "x509certificates"
                     || kl == "val" && map.contains_key("encoding")
                 {
-                    collect_x509_values(v, ders);
+                    collect_x509_values(v, ders, seen_hashes, 0);
                 } else if kl == "x509ski" {
                     if let Some(s) = value_to_string(v) {
                         extras.push(ServiceDigitalIdentity::X509Ski { ski_hex: s });
@@ -372,7 +376,7 @@ fn collect_identities_recursive(
                         extras.push(ServiceDigitalIdentity::Other { value: s });
                     }
                 } else {
-                    collect_identities_recursive(v, ders, extras, depth + 1);
+                    collect_identities_recursive(v, ders, seen_hashes, extras, depth + 1);
                 }
             }
         }
@@ -380,26 +384,37 @@ fn collect_identities_recursive(
     }
 }
 
-fn collect_x509_values(val: &Value, ders: &mut Vec<Vec<u8>>) {
+fn collect_x509_values(
+    val: &Value,
+    ders: &mut Vec<Vec<u8>>,
+    seen_hashes: &mut std::collections::HashSet<[u8; 32]>,
+    depth: usize,
+) {
+    if depth > 8 || ders.len() >= MAX_X509_CERTS_PER_IDENTITY {
+        return;
+    }
     match val {
         Value::String(s) => {
             let clean: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
             if let Some(der) = decode_standard_base64(&clean)
                 && !der.is_empty()
                 && der.len() <= MAX_CERT_DER_BYTES
-                && !ders.iter().any(|existing| existing == &der)
+                && seen_hashes.insert(crate::hash::sha256_bytes(&der))
             {
                 ders.push(der);
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_x509_values(item, ders);
+                if ders.len() >= MAX_X509_CERTS_PER_IDENTITY {
+                    break;
+                }
+                collect_x509_values(item, ders, seen_hashes, depth + 1);
             }
         }
         Value::Object(map) => {
             if let Some(v) = map.get("val").or_else(|| map.get("value")) {
-                collect_x509_values(v, ders);
+                collect_x509_values(v, ders, seen_hashes, depth + 1);
             }
         }
         _ => {}
@@ -517,6 +532,40 @@ mod tests {
             svc.digital_identities
                 .iter()
                 .any(|id| matches!(id, ServiceDigitalIdentity::Jwk { .. }))
+        );
+    }
+
+    #[test]
+    fn caps_and_deduplicates_x509_certificates_per_identity() {
+        let mut cert_entries = Vec::new();
+        for i in 0u16..400 {
+            let b64 = crate::hash::base64_encode(&[0x30, 0x03, (i >> 8) as u8, (i & 0xFF) as u8]);
+            cert_entries.push(serde_json::json!({"val": b64}));
+            if i < 10 {
+                cert_entries.push(serde_json::json!({"val": b64}));
+            }
+        }
+        let lote_json = serde_json::json!({
+            "ListAndSchemeInformation": {
+                "LoTEVersionIdentifier": 1,
+                "LoTESequenceNumber": 1,
+                "SchemeTerritory": "EU"
+            },
+            "TrustedEntitiesList": [{
+                "TrustedEntityInformation": { "TEName": "Cap Test" },
+                "TrustedEntityServices": [{
+                    "ServiceInformation": {
+                        "ServiceName": "Svc",
+                        "ServiceTypeIdentifier": "http://uri.etsi.org/19602/SvcType/PID/Issuance",
+                        "ServiceDigitalIdentity": { "X509Certificates": cert_entries }
+                    }
+                }]
+            }]
+        });
+        let snap = parse_lote_json(&serde_json::to_vec(&lote_json).expect("json")).expect("lote");
+        assert_eq!(
+            snap.services[0].cert_ders.len(),
+            MAX_X509_CERTS_PER_IDENTITY
         );
     }
 }

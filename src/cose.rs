@@ -330,7 +330,13 @@ pub fn parse_cose_sign1(cose_bytes: &[u8]) -> Result<ParsedCoseSign1, TrustError
         }
     }
 
-    // Reject unknown critical header parameters (label 2).
+    // RFC 9052 §3.1: crit (label 2) must only appear in protected headers, must be a non-empty
+    // array of unique understood labels, and every listed label must exist in protected headers.
+    if map_get_int(&unprotected_entries, 2).is_some() {
+        return Err(TrustError::CertificateValidation(
+            "COSE crit header (label 2) must not appear in unprotected header".into(),
+        ));
+    }
     if let Some(crit_val) = map_get_int(&protected_entries, 2) {
         let CborValue::Array(crit_items) = crit_val else {
             return Err(TrustError::CertificateValidation(
@@ -342,33 +348,53 @@ pub fn parse_cose_sign1(cose_bytes: &[u8]) -> Result<ParsedCoseSign1, TrustError
                 "COSE crit header (label 2) must not be empty".into(),
             ));
         }
-        for item in crit_items {
-            let understood = matches!(item, CborValue::Int(1 | 3 | 4 | 33));
+        for (idx, item) in crit_items.iter().enumerate() {
+            if crit_items[..idx].iter().any(|prev| prev == item) {
+                return Err(TrustError::CertificateValidation(format!(
+                    "duplicate COSE crit header parameter: {item:?}"
+                )));
+            }
+            let understood = match item {
+                CborValue::Int(1 | 33) => true,
+                CborValue::Text(s) => s == "x5chain",
+                _ => false,
+            };
             if !understood {
                 return Err(TrustError::Unsupported(format!(
                     "unsupported critical COSE header parameter: {item:?}"
                 )));
             }
+            if !protected_entries.iter().any(|(k, _)| k == item) {
+                return Err(TrustError::CertificateValidation(format!(
+                    "COSE crit header references label {item:?} not present in protected header"
+                )));
+            }
         }
     }
 
-    // Extract algorithm (label 1) — must be present in protected header for C2PA/COSE_Sign1.
-    let alg_id =
-        match map_get_int(&protected_entries, 1).or_else(|| map_get_int(&unprotected_entries, 1)) {
-            Some(CborValue::Int(id)) => *id,
-            _ => {
-                return Err(TrustError::CertificateValidation(
-                    "COSE_Sign1 is missing integer alg header (label 1)".into(),
-                ));
-            }
-        };
+    // Extract algorithm (label 1) — must be present in protected header only.
+    let alg_id = match map_get_int(&protected_entries, 1) {
+        Some(CborValue::Int(id)) => *id,
+        _ => {
+            return Err(TrustError::CertificateValidation(
+                "COSE_Sign1 protected header is missing integer alg header (label 1)".into(),
+            ));
+        }
+    };
     let algorithm = CoseAlgorithm::from_cose_id(alg_id);
 
-    // Extract x5chain: prefer integer label 33 over legacy string "x5chain" per C2PA Spec 2.3–2.5.
-    let x5chain_val = map_get_int(&protected_entries, 33)
-        .or_else(|| map_get_int(&unprotected_entries, 33))
-        .or_else(|| map_get_text(&protected_entries, "x5chain"))
-        .or_else(|| map_get_text(&unprotected_entries, "x5chain"));
+    // Extract x5chain: reject dual label 33 + string "x5chain" across headers, and prefer
+    // protected headers over unprotected headers.
+    let prot_33 = map_get_int(&protected_entries, 33);
+    let prot_str = map_get_text(&protected_entries, "x5chain");
+    let unprot_33 = map_get_int(&unprotected_entries, 33);
+    let unprot_str = map_get_text(&unprotected_entries, "x5chain");
+    if (prot_33.is_some() || unprot_33.is_some()) && (prot_str.is_some() || unprot_str.is_some()) {
+        return Err(TrustError::CertificateValidation(
+            "COSE_Sign1 must not contain both x5chain label 33 and string \"x5chain\"".into(),
+        ));
+    }
+    let x5chain_val = prot_33.or(prot_str).or(unprot_33).or(unprot_str);
     let x5chain_ders = match x5chain_val {
         Some(val) => extract_x5chain(val)?,
         None => Vec::new(),
@@ -588,7 +614,7 @@ pub fn verify_cose_sign1(
         .tsa
         .map(|v| v.with_embedded_ltv(&[], &parsed.stapled_crls, &parsed.stapled_ocsp_responses));
 
-    // Verify embedded RFC 3161 timestamps (`sigTst2` over Countersign_structure; `sigTst` over Sig_structure / payload).
+    // Verify embedded RFC 3161 timestamps (`sigTst2` over Countersign_structure; `sigTst` over Sig_structure).
     let mut timestamps: Vec<TimestampEvidence> = Vec::new();
     if !parsed.sig_tst2_tokens.is_empty() {
         let countersign_tbs = build_c2pa_countersign_tbs(
@@ -605,16 +631,11 @@ pub fn verify_cose_sign1(
         }
     }
     for tok in &parsed.sig_tst_tokens {
-        let ev = timestamp::verify_timestamp_token(tok, &sig_structure, augmented_tsa.as_ref());
-        if ev.check == SignatureCheck::Mismatch {
-            timestamps.push(timestamp::verify_timestamp_token(
-                tok,
-                effective_payload,
-                augmented_tsa.as_ref(),
-            ));
-        } else {
-            timestamps.push(ev);
-        }
+        timestamps.push(timestamp::verify_timestamp_token(
+            tok,
+            &sig_structure,
+            augmented_tsa.as_ref(),
+        ));
     }
 
     let best_ts = timestamps
@@ -638,13 +659,14 @@ pub fn verify_cose_sign1(
         .unwrap_or(SignerTrust::NotEvaluated);
 
     let eidas = match (trust_pool, certificate_path.as_ref()) {
-        (Some(pool), Some(path)) => Some(evaluate_eidas_signature(
+        (Some(pool), Some(path)) => Some(crate::eidas::evaluate_eidas_signature_with_algs(
             &SignatureCheck::Match,
             path,
             leaf_der,
             best_ts,
             pool,
             crypto_policy,
+            &[parsed.algorithm.as_str()],
         )),
         _ => None,
     };
@@ -1482,5 +1504,91 @@ mod tests {
             vec![b"mock-ocsp-der".to_vec()]
         );
         assert_eq!(parsed.stapled_crls, vec![b"mock-crl-der".to_vec()]);
+    }
+
+    #[test]
+    fn rejects_unprotected_alg_dual_x5chain_shadowing_and_invalid_crit() {
+        let make_cose = |prot_map: &[u8], unprot_map: &[u8]| -> Vec<u8> {
+            let mut cose = Vec::new();
+            encode_cbor_head(4, 4, &mut cose);
+            encode_cbor_bstr(prot_map, &mut cose);
+            cose.extend_from_slice(unprot_map);
+            cose.push(0xF6); // null payload
+            encode_cbor_bstr(&[0u8; 64], &mut cose);
+            cose
+        };
+
+        // 1. alg (label 1) in unprotected header only must be rejected.
+        let mut unprot_alg = Vec::new();
+        encode_cbor_head(5, 1, &mut unprot_alg);
+        encode_cbor_int(1, &mut unprot_alg);
+        encode_cbor_int(-7, &mut unprot_alg);
+        assert!(parse_cose_sign1(&make_cose(&[], &unprot_alg)).is_err());
+
+        // 2. Protected "x5chain" shadowed by unprotected label 33 must be rejected.
+        let mut prot_str_x5 = Vec::new();
+        encode_cbor_head(5, 2, &mut prot_str_x5);
+        encode_cbor_int(1, &mut prot_str_x5);
+        encode_cbor_int(-7, &mut prot_str_x5);
+        encode_cbor_tstr("x5chain", &mut prot_str_x5);
+        encode_cbor_bstr(b"real-cert", &mut prot_str_x5);
+
+        let mut unprot_33 = Vec::new();
+        encode_cbor_head(5, 1, &mut unprot_33);
+        encode_cbor_int(33, &mut unprot_33);
+        encode_cbor_bstr(b"attacker-cert", &mut unprot_33);
+        assert!(parse_cose_sign1(&make_cose(&prot_str_x5, &unprot_33)).is_err());
+
+        // Protected "x5chain" alone is accepted.
+        let parsed_str_x5 = parse_cose_sign1(&make_cose(&prot_str_x5, &[0xA0])).expect("prot str");
+        assert_eq!(parsed_str_x5.x5chain_ders, vec![b"real-cert".to_vec()]);
+
+        // 3. crit (label 2) in unprotected header must be rejected.
+        let mut prot_alg_only = Vec::new();
+        encode_cbor_head(5, 1, &mut prot_alg_only);
+        encode_cbor_int(1, &mut prot_alg_only);
+        encode_cbor_int(-7, &mut prot_alg_only);
+
+        let mut unprot_crit = Vec::new();
+        encode_cbor_head(5, 1, &mut unprot_crit);
+        encode_cbor_int(2, &mut unprot_crit);
+        encode_cbor_head(4, 1, &mut unprot_crit);
+        encode_cbor_int(1, &mut unprot_crit);
+        assert!(parse_cose_sign1(&make_cose(&prot_alg_only, &unprot_crit)).is_err());
+
+        // 4. crit listing label 33 when 33 is NOT in protected header must be rejected.
+        let mut prot_crit_missing = Vec::new();
+        encode_cbor_head(5, 2, &mut prot_crit_missing);
+        encode_cbor_int(1, &mut prot_crit_missing);
+        encode_cbor_int(-7, &mut prot_crit_missing);
+        encode_cbor_int(2, &mut prot_crit_missing);
+        encode_cbor_head(4, 1, &mut prot_crit_missing);
+        encode_cbor_int(33, &mut prot_crit_missing);
+        assert!(parse_cose_sign1(&make_cose(&prot_crit_missing, &unprot_33)).is_err());
+
+        // 5. crit listing unimplemented label 3 or 4 must be rejected even if present in protected.
+        let mut prot_crit_unimpl = Vec::new();
+        encode_cbor_head(5, 3, &mut prot_crit_unimpl);
+        encode_cbor_int(1, &mut prot_crit_unimpl);
+        encode_cbor_int(-7, &mut prot_crit_unimpl);
+        encode_cbor_int(3, &mut prot_crit_unimpl);
+        encode_cbor_tstr("application/cbor", &mut prot_crit_unimpl);
+        encode_cbor_int(2, &mut prot_crit_unimpl);
+        encode_cbor_head(4, 1, &mut prot_crit_unimpl);
+        encode_cbor_int(3, &mut prot_crit_unimpl);
+        assert!(parse_cose_sign1(&make_cose(&prot_crit_unimpl, &[0xA0])).is_err());
+
+        // 6. crit listing label 33 when 33 IS in protected header is accepted.
+        let mut prot_crit_ok = Vec::new();
+        encode_cbor_head(5, 3, &mut prot_crit_ok);
+        encode_cbor_int(1, &mut prot_crit_ok);
+        encode_cbor_int(-7, &mut prot_crit_ok);
+        encode_cbor_int(33, &mut prot_crit_ok);
+        encode_cbor_bstr(b"leaf-cert", &mut prot_crit_ok);
+        encode_cbor_int(2, &mut prot_crit_ok);
+        encode_cbor_head(4, 1, &mut prot_crit_ok);
+        encode_cbor_int(33, &mut prot_crit_ok);
+        let ok = parse_cose_sign1(&make_cose(&prot_crit_ok, &[0xA0])).expect("valid crit");
+        assert_eq!(ok.x5chain_ders, vec![b"leaf-cert".to_vec()]);
     }
 }
