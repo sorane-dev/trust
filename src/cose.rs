@@ -64,6 +64,20 @@ pub enum CoseAlgorithm {
     Rs384,
     /// RSASSA-PKCS1-v1_5 w/ SHA-512 (COSE alg `-259`).
     Rs512,
+    /// ML-DSA-44 (FIPS 204, COSE alg `-48`).
+    MlDsa44,
+    /// ML-DSA-65 (FIPS 204, COSE alg `-49`).
+    MlDsa65,
+    /// ML-DSA-87 (FIPS 204, COSE alg `-50`).
+    MlDsa87,
+    /// SLH-DSA-SHA2-128f (FIPS 205, Sorane/IANA provisional COSE alg `-65538`).
+    SlhDsaSha2_128f,
+    /// SLH-DSA-SHAKE-128f (FIPS 205, Sorane/IANA provisional COSE alg `-65543`).
+    SlhDsaShake128f,
+    /// SLH-DSA-SHA2-256f (FIPS 205, Sorane/IANA provisional COSE alg `-65544`).
+    SlhDsaSha2_256f,
+    /// SLH-DSA-SHAKE-256f (FIPS 205, Sorane/IANA provisional COSE alg `-65545`).
+    SlhDsaShake256f,
     /// Unrecognized COSE algorithm ID.
     Other(i64),
 }
@@ -78,9 +92,16 @@ impl CoseAlgorithm {
             -37 => Self::Ps256,
             -38 => Self::Ps384,
             -39 => Self::Ps512,
+            -48 => Self::MlDsa44,
+            -49 => Self::MlDsa65,
+            -50 => Self::MlDsa87,
             -257 => Self::Rs256,
             -258 => Self::Rs384,
             -259 => Self::Rs512,
+            -65538 => Self::SlhDsaSha2_128f,
+            -65543 => Self::SlhDsaShake128f,
+            -65544 => Self::SlhDsaSha2_256f,
+            -65545 => Self::SlhDsaShake256f,
             other => Self::Other(other),
         }
     }
@@ -94,15 +115,36 @@ impl CoseAlgorithm {
             Self::Ps256 => -37,
             Self::Ps384 => -38,
             Self::Ps512 => -39,
+            Self::MlDsa44 => -48,
+            Self::MlDsa65 => -49,
+            Self::MlDsa87 => -50,
             Self::Rs256 => -257,
             Self::Rs384 => -258,
             Self::Rs512 => -259,
+            Self::SlhDsaSha2_128f => -65538,
+            Self::SlhDsaShake128f => -65543,
+            Self::SlhDsaSha2_256f => -65544,
+            Self::SlhDsaShake256f => -65545,
             Self::Other(id) => id,
         }
     }
 
+    /// Returns `true` for NIST FIPS 204/205 post-quantum signature algorithms.
+    pub const fn is_pqc(self) -> bool {
+        matches!(
+            self,
+            Self::MlDsa44
+                | Self::MlDsa65
+                | Self::MlDsa87
+                | Self::SlhDsaSha2_128f
+                | Self::SlhDsaShake128f
+                | Self::SlhDsaSha2_256f
+                | Self::SlhDsaShake256f
+        )
+    }
+
     /// Return the IEEE P1363 ECDSA coordinate byte length (`32`, `48`, or `66`) for ECDSA
-    /// algorithms, or `None` for RSA / other algorithms.
+    /// algorithms, or `None` for RSA / PQC / other algorithms.
     pub const fn ecdsa_coord_len(self) -> Option<usize> {
         match self {
             Self::Es256 => Some(32),
@@ -124,6 +166,13 @@ impl CoseAlgorithm {
             Self::Rs256 => "RS256",
             Self::Rs384 => "RS384",
             Self::Rs512 => "RS512",
+            Self::MlDsa44 => "ML-DSA-44",
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::MlDsa87 => "ML-DSA-87",
+            Self::SlhDsaSha2_128f => "SLH-DSA-SHA2-128f",
+            Self::SlhDsaShake128f => "SLH-DSA-SHAKE-128f",
+            Self::SlhDsaSha2_256f => "SLH-DSA-SHA2-256f",
+            Self::SlhDsaShake256f => "SLH-DSA-SHAKE-256f",
             Self::Other(_) => "OTHER",
         }
     }
@@ -551,6 +600,18 @@ pub fn verify_cose_sign1(
         CoseAlgorithm::Other(id) => {
             return Err(TrustError::Unsupported(format!(
                 "unsupported COSE_Sign1 algorithm id {id}"
+            )));
+        }
+        pqc if pqc.is_pqc() => {
+            return Err(TrustError::Unsupported(format!(
+                "PQC COSE_Sign1 algorithm {} requires an external/PQC verifier backend",
+                pqc.as_str()
+            )));
+        }
+        other => {
+            return Err(TrustError::Unsupported(format!(
+                "unsupported COSE_Sign1 algorithm {}",
+                other.as_str()
             )));
         }
     };
@@ -1590,5 +1651,46 @@ mod tests {
         encode_cbor_int(33, &mut prot_crit_ok);
         let ok = parse_cose_sign1(&make_cose(&prot_crit_ok, &[0xA0])).expect("valid crit");
         assert_eq!(ok.x5chain_ders, vec![b"leaf-cert".to_vec()]);
+    }
+
+    #[test]
+    fn cose_pqc_algorithm_ids_roundtrip_and_prepare() {
+        let profile = crate::CryptoProfile::pqc_hybrid_2026_12();
+        assert_eq!(profile.id, crate::PROFILE_PQC_HYBRID_2026_12);
+        assert_eq!(profile.kem_sunset_date, "2031-12-31");
+        assert_eq!(profile.signature_sunset_date, "2035-12-31");
+        for alg in [
+            CoseAlgorithm::MlDsa44,
+            CoseAlgorithm::MlDsa65,
+            CoseAlgorithm::MlDsa87,
+            CoseAlgorithm::SlhDsaSha2_128f,
+            CoseAlgorithm::SlhDsaShake128f,
+            CoseAlgorithm::SlhDsaSha2_256f,
+            CoseAlgorithm::SlhDsaShake256f,
+        ] {
+            assert!(alg.is_pqc());
+            assert_eq!(CoseAlgorithm::from_cose_id(alg.cose_id()), alg);
+            assert!(
+                profile
+                    .policy
+                    .check_algorithm(alg.as_str(), None, 1_900_000_000)
+                    .acceptable
+            );
+        }
+        assert!(
+            profile
+                .policy
+                .check_algorithm("X-Wing", None, 1_900_000_000)
+                .acceptable
+        );
+        let opts = CoseSign1Options::new(CoseAlgorithm::MlDsa87);
+        let prepared =
+            prepare_cose_sign1(b"payload", b"leaf-cert-der", &[], &opts).expect("prepare pqc cose");
+        assert_eq!(prepared.algorithm(), CoseAlgorithm::MlDsa87);
+        let built = prepared
+            .finalize(&[0x5a; 32], &[])
+            .expect("finalize pqc cose");
+        let parsed = parse_cose_sign1(&built).expect("parse pqc cose");
+        assert_eq!(parsed.algorithm, CoseAlgorithm::MlDsa87);
     }
 }

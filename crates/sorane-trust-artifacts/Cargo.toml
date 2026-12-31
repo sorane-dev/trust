@@ -18,12 +18,13 @@ all-features = true
 default = ["keys", "attestation", "age", "openpgp-sym"]
 keys = ["dep:base64", "dep:serde_json", "dep:sha2"]
 attestation = ["dep:base64", "dep:serde_json"]
-age = ["dep:base64", "dep:ed25519-dalek", "dep:hkdf", "dep:hmac", "dep:ml-kem", "dep:sha2", "dep:sha3", "dep:subtle"]
-openpgp-sym = ["dep:aes-gcm", "dep:base64", "dep:hkdf", "dep:sha2"]
+age = ["dep:base64", "dep:ed25519-dalek", "dep:hkdf", "dep:hmac", "dep:ml-kem", "dep:sha2", "dep:sha3", "dep:subtle", "dep:zeroize"]
+openpgp-sym = ["dep:aes-gcm", "dep:argon2", "dep:base64", "dep:hkdf", "dep:sha2", "dep:zeroize"]
 
 [dependencies]
 sorane-trust = { version = "0.2.1", path = "../..", default-features = false }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"], optional = true }
+argon2 = { version = "0.5", default-features = false, features = ["zeroize"], optional = true }
 base64 = { version = "0.23", optional = true }
 ed25519-dalek = { version = "3.0", default-features = false, optional = true }
 hkdf = { version = "0.13", default-features = false, optional = true }
@@ -34,3 +35,4 @@ serde_json = { version = "1", optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
 sha3 = { version = "0.12", default-features = false, optional = true }
 subtle = { version = "2", optional = true }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }

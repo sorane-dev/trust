@@ -1,0 +1,89 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "library",
+      "name": "sorane-trust",
+      "version": "0.2.1",
+      "description": "Clean-room Sans-IO X.509/PKI/CMS/CAdES/COSE/JAdES/age/OpenPGP v6 cryptographic foundation."
+    },
+    "properties": [
+      { "name": "sorane:crypto-profile", "value": "pqc-hybrid-2026.12" }
+    ]
+  },
+  "components": [
+    {
+      "bom-ref": "trust-crypto-sha256",
+      "type": "cryptographic-asset",
+      "name": "SHA-256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "hash", "parameterSetIdentifier": "SHA-256", "cryptoFunctions": ["digest"], "nistQuantumSecurityLevel": 2 }
+      },
+      "evidence": {
+        "occurrences": [
+          { "location": "src/certificate.rs" },
+          { "location": "src/cms.rs" },
+          { "location": "src/cms_sign.rs" },
+          { "location": "src/eidas.rs" },
+          { "location": "src/pki.rs" },
+          { "location": "crates/sorane-trust-artifacts/src/keys.rs" }
+        ]
+      }
+    },
+    {
+      "bom-ref": "trust-crypto-argon2id",
+      "type": "cryptographic-asset",
+      "name": "Argon2id",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "kdf", "parameterSetIdentifier": "Argon2id", "cryptoFunctions": ["keyderive"], "nistQuantumSecurityLevel": 2 }
+      },
+      "evidence": { "occurrences": [{ "location": "crates/sorane-trust-artifacts/src/openpgp_sym.rs" }] }
+    },
+    {
+      "bom-ref": "trust-crypto-aes256-gcm",
+      "type": "cryptographic-asset",
+      "name": "AES-256-GCM",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "ae", "parameterSetIdentifier": "AES-256-GCM", "mode": "gcm", "cryptoFunctions": ["encrypt", "decrypt"], "nistQuantumSecurityLevel": 5 }
+      },
+      "evidence": { "occurrences": [{ "location": "crates/sorane-trust-artifacts/src/openpgp_sym.rs" }] }
+    },
+    {
+      "bom-ref": "trust-crypto-mlkem768-x25519",
+      "type": "cryptographic-asset",
+      "name": "ML-KEM-768+X25519",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "kem", "parameterSetIdentifier": "ML-KEM-768+X25519", "cryptoFunctions": ["encapsulate", "decapsulate"], "nistQuantumSecurityLevel": 3 }
+      },
+      "evidence": { "occurrences": [{ "location": "crates/sorane-trust-artifacts/src/age_crypto.rs" }] }
+    },
+    {
+      "bom-ref": "trust-crypto-rsa-pkcs1",
+      "type": "cryptographic-asset",
+      "name": "RS256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "signature", "parameterSetIdentifier": "RS256", "cryptoFunctions": ["sign", "verify"], "nistQuantumSecurityLevel": 0 }
+      },
+      "properties": [{ "name": "ca:target-migration-date", "value": "2035-12-31" }],
+      "evidence": { "occurrences": [{ "location": "src/cms.rs" }, { "location": "src/cms_sign.rs" }] }
+    },
+    {
+      "bom-ref": "trust-crypto-x25519-legacy",
+      "type": "cryptographic-asset",
+      "name": "X25519",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "key-agree", "parameterSetIdentifier": "X25519", "cryptoFunctions": ["encapsulate", "decapsulate"], "nistQuantumSecurityLevel": 0 }
+      },
+      "properties": [{ "name": "ca:target-migration-date", "value": "2031-12-31" }],
+      "evidence": { "occurrences": [{ "location": "crates/sorane-trust-artifacts/src/age_crypto.rs" }] }
+    }
+  ]
+}

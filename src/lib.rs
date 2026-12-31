@@ -64,8 +64,9 @@ pub use cose::{
 pub use cose::{CoseSign1VerificationReport, verify_cose_sign1};
 pub use eidas::{
     CertificateQualification, CertificateQualificationInput, CertificateQualificationReport,
-    CryptoPolicy, CryptoSuitability, EidasValidationReport, EtsiMainIndication, EtsiSubIndication,
-    QscdStatus, SignatureQualification, TimestampQualification,
+    CryptoPolicy, CryptoProfile, CryptoSuitability, EidasValidationReport, EtsiMainIndication,
+    EtsiSubIndication, KEM_SUNSET_UNIX, PROFILE_PQC_HYBRID_2026_12, QscdStatus,
+    SIGNATURE_SUNSET_UNIX, SignatureQualification, TimestampQualification,
     determine_certificate_qualification,
 };
 #[cfg(feature = "verification")]
