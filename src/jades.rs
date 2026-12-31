@@ -274,9 +274,9 @@ pub fn parse_compact_jades(compact: &str) -> Result<ParsedCompactJades, TrustErr
                     "unsupported critical JAdES header parameter: '{crit_param}'"
                 )));
             }
-            if !header_obj
+            if header_obj
                 .get(crit_param.as_str())
-                .is_some_and(|v| !v.is_null())
+                .is_none_or(|v| v.is_null())
             {
                 return Err(TrustError::CertificateValidation(format!(
                     "JAdES crit header parameter '{crit_param}' is not present in protected header"
