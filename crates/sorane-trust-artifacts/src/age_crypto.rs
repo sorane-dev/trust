@@ -840,11 +840,15 @@ pub fn inspect_age_header(input: &[u8]) -> Result<AgeHeaderSummary, String> {
 }
 
 fn hkdf_sha256_32(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
-    let hk = hkdf::Hkdf::<Sha256>::new(Some(salt), ikm);
-    let mut out = [0u8; 32];
-    // 32 bytes is always <= 255 * 32 = 8160 bytes (RFC 5869 limit for SHA-256).
-    let _ = hk.expand(info, &mut out);
-    out
+    use hmac::{Hmac, KeyInit, Mac};
+    // RFC 5869 §2.3 for L = HashLen = 32: OKM = T(1) = HMAC-SHA256(PRK, info || 0x01).
+    let (prk, _) = hkdf::Hkdf::<Sha256>::extract(Some(salt), ikm);
+    let Ok(mut mac) = <Hmac<Sha256> as KeyInit>::new_from_slice(&prk) else {
+        unreachable!("HMAC-SHA256 accepts any key length");
+    };
+    mac.update(info);
+    mac.update(&[1u8]);
+    mac.finalize().into_bytes().into()
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], String> {

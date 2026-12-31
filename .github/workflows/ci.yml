@@ -85,3 +85,5 @@ jobs:
           tar -xzf "$TOOLS_DIR/cargo-audit.tgz" --strip-components=1 -C "$TOOLS_DIR"
           "$TOOLS_DIR/cargo-audit" audit
 
+  security-triad:
+    uses: sorane-dev/sorane/.github/workflows/reusable-security-triad.yml@e22c6a30dc8d033019f79d2e0da8242a26c468f4
