@@ -1,0 +1,43 @@
+[package]
+name = "sorane-trust-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sorane-trust = { path = "..", features = ["verification"] }
+sorane-trust-artifacts = { path = "../crates/sorane-trust-artifacts" }
+
+[[bin]]
+name = "fuzz_cms"
+path = "fuzz_targets/fuzz_cms.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cose"
+path = "fuzz_targets/fuzz_cose.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_jades"
+path = "fuzz_targets/fuzz_jades.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_artifacts"
+path = "fuzz_targets/fuzz_artifacts.rs"
+test = false
+doc = false
+bench = false

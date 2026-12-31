@@ -798,6 +798,7 @@ pub fn parse_qc_statements_from_der(der: &[u8]) -> Option<QcStatements> {
                             && let Some((lang_tag, lang_bytes, _)) = read_tlv(after_url)
                             && let Some(url) = decode_asn1_string(url_tag, url_bytes)
                             && let Some(language) = decode_asn1_string(lang_tag, lang_bytes)
+                            && is_safe_http_url(&url)
                         {
                             qc.qc_pds_locations.push(QcPdsLocation { url, language });
                         }
@@ -846,8 +847,83 @@ pub fn parse_qc_statements_from_der(der: &[u8]) -> Option<QcStatements> {
     Some(qc)
 }
 
+/// Validate that `url` is a safe `http://` or `https://` URI with a non-empty host
+/// and without ASCII/Unicode control characters, whitespace, or authority userinfo (`@`).
+///
+/// Rejects non-HTTP(S) schemes (such as `file://`, `ldap://`, `gopher://`, `javascript:`),
+/// CRLF / control-character injection in any URI component, and embedded credentials.
+pub fn is_safe_http_url(url: &str) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    if url.chars().any(|c| {
+        c.is_ascii_control() || c.is_ascii_whitespace() || c.is_control() || c.is_whitespace()
+    }) {
+        return false;
+    }
+    let bytes = url.as_bytes();
+    let after_scheme = if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        &url[8..]
+    } else if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        &url[7..]
+    } else {
+        return false;
+    };
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let Some((addr, after_bracket)) = ipv6_rest.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty()
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        if !after_bracket.is_empty() {
+            let Some(port) = after_bracket.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    if let Some(port) = port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    true
+}
+
 /// Parse Authority Information Access (AIA: OCSP & CA Issuers) and CRL Distribution Points (CDP)
 /// URIs from raw X.509 DER bytes.
+///
+/// Only safe `http://` and `https://` URIs accepted by [`is_safe_http_url`] are retained.
 pub fn parse_authority_access_from_der(der: &[u8]) -> Option<AuthorityAccessInfo> {
     if der.is_empty() || der.len() > MAX_CERT_DER_BYTES {
         return None;
@@ -878,10 +954,10 @@ pub fn parse_authority_access_from_der(der: &[u8]) -> Option<AuthorityAccessInfo
             let Ok(uri) = std::str::from_utf8(loc_bytes) else {
                 continue;
             };
-            let uri = uri.trim().to_owned();
-            if uri.is_empty() {
+            if !is_safe_http_url(uri) {
                 continue;
             }
+            let uri = uri.to_owned();
             match method_oid.as_str() {
                 "1.3.6.1.5.5.7.48.1" if !info.ocsp_urls.contains(&uri) => {
                     info.ocsp_urls.push(uri);
@@ -913,9 +989,10 @@ pub fn parse_authority_access_from_der(der: &[u8]) -> Option<AuthorityAccessInfo
                     general_names = next_gn;
                     if gn_tag == 0x86
                         && let Ok(uri) = std::str::from_utf8(gn_bytes)
+                        && is_safe_http_url(uri)
                     {
-                        let uri = uri.trim().to_owned();
-                        if !uri.is_empty() && !info.crl_distribution_points.contains(&uri) {
+                        let uri = uri.to_owned();
+                        if !info.crl_distribution_points.contains(&uri) {
                             info.crl_distribution_points.push(uri);
                         }
                     }
@@ -1046,5 +1123,149 @@ mod tests {
         assert_eq!(vat.value, "123456789");
 
         assert!(parse_semantic_identifier("organizationIdentifier", "plain-org").is_none());
+    }
+
+    #[test]
+    fn validates_safe_http_urls_and_rejects_dangerous_uris() {
+        assert!(is_safe_http_url("https://ocsp.example.eu/status"));
+        assert!(is_safe_http_url("http://crl.example.com:8080/ca.crl?v=1"));
+        assert!(is_safe_http_url("HTTPS://EXAMPLE.COM/pds.pdf"));
+        assert!(is_safe_http_url("http://[2001:db8::1]:8080/ocsp"));
+        assert!(is_safe_http_url(
+            "https://example.com/path?contact=a@b.example"
+        ));
+
+        assert!(!is_safe_http_url(""));
+        assert!(!is_safe_http_url("file:///etc/passwd"));
+        assert!(!is_safe_http_url("ldap://ldap.example.com/cn=ca"));
+        assert!(!is_safe_http_url("gopher://127.0.0.1:70/_"));
+        assert!(!is_safe_http_url("javascript:alert(1)"));
+        assert!(!is_safe_http_url("https://user:pass@example.com/ocsp"));
+        assert!(!is_safe_http_url("https://example.com\r\nX-Injected: 1"));
+        assert!(!is_safe_http_url("https://example.com/crl\n"));
+        assert!(!is_safe_http_url("https://example.com/path?x=1\x00"));
+        assert!(!is_safe_http_url("https://example.com/has space"));
+        assert!(!is_safe_http_url("https://"));
+        assert!(!is_safe_http_url("https:///no-host"));
+        assert!(!is_safe_http_url("https://evil.com\\@good.com"));
+        assert!(!is_safe_http_url("https://example.com:99999/bad-port"));
+    }
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else if body.len() <= 0xFF {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn seq(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for item in items {
+            body.extend_from_slice(item);
+        }
+        tlv(0x30, &body)
+    }
+
+    fn build_minimal_cert_with_extensions(exts: &[Vec<u8>]) -> Vec<u8> {
+        let tbs = seq(&[
+            tlv(0xA0, &tlv(0x02, &[2])),
+            tlv(0x02, &[1]),
+            seq(&[tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]),
+            seq(&[]),
+            seq(&[tlv(0x17, b"250101000000Z"), tlv(0x17, b"300101000000Z")]),
+            seq(&[]),
+            seq(&[]),
+            tlv(0xA3, &seq(exts)),
+        ]);
+        seq(&[tbs, seq(&[]), tlv(0x03, &[0x00])])
+    }
+
+    #[test]
+    fn filters_unsafe_uris_from_aia_cdp_and_qc_pds() {
+        let oid_ocsp = tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01]);
+        let oid_ca_issuers = tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02]);
+        let aia = seq(&[
+            tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01]),
+            tlv(
+                0x04,
+                &seq(&[
+                    seq(&[oid_ocsp.clone(), tlv(0x86, b"https://ocsp.good.example")]),
+                    seq(&[oid_ocsp.clone(), tlv(0x86, b"file:///etc/passwd")]),
+                    seq(&[
+                        oid_ocsp,
+                        tlv(0x86, b"https://ocsp.bad.example\r\nHost: evil"),
+                    ]),
+                    seq(&[
+                        oid_ca_issuers.clone(),
+                        tlv(0x86, b"http://ca.good.example/issuer.cer"),
+                    ]),
+                    seq(&[
+                        oid_ca_issuers,
+                        tlv(0x86, b"https://user:pass@ca.bad.example/issuer.cer"),
+                    ]),
+                ]),
+            ),
+        ]);
+        let dp = seq(&[tlv(
+            0xA0,
+            &tlv(
+                0xA0,
+                &[
+                    tlv(0x86, b"ldap://ldap.example/cn=crl"),
+                    tlv(0x86, b"gopher://127.0.0.1:70/_crl"),
+                    tlv(0x86, b"https://crl.good.example/ca.crl"),
+                ]
+                .concat(),
+            ),
+        )]);
+        let cdp = seq(&[tlv(0x06, &[0x55, 0x1D, 0x1F]), tlv(0x04, &seq(&[dp]))]);
+
+        let pds_stmt = seq(&[
+            tlv(0x06, &[0x04, 0x00, 0x8E, 0x46, 0x01, 0x05]),
+            seq(&[
+                seq(&[
+                    tlv(0x16, b"https://pds.good.example/en.pdf"),
+                    tlv(0x13, b"en"),
+                ]),
+                seq(&[tlv(0x16, b"file:///etc/shadow"), tlv(0x13, b"de")]),
+                seq(&[
+                    tlv(0x16, b"https://pds.bad.example/fr.pdf\r\n"),
+                    tlv(0x13, b"fr"),
+                ]),
+            ]),
+        ]);
+        let qc_ext = seq(&[
+            tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x03]),
+            tlv(0x04, &seq(&[pds_stmt])),
+        ]);
+
+        let cert_der = build_minimal_cert_with_extensions(&[aia, cdp, qc_ext]);
+        let access = parse_authority_access_from_der(&cert_der).expect("aia/cdp");
+        assert_eq!(access.ocsp_urls, vec!["https://ocsp.good.example"]);
+        assert_eq!(
+            access.ca_issuers_urls,
+            vec!["http://ca.good.example/issuer.cer"]
+        );
+        assert_eq!(
+            access.crl_distribution_points,
+            vec!["https://crl.good.example/ca.crl"]
+        );
+
+        let qc = parse_qc_statements_from_der(&cert_der).expect("qc");
+        assert_eq!(
+            qc.qc_pds_locations,
+            vec![QcPdsLocation {
+                url: "https://pds.good.example/en.pdf".to_owned(),
+                language: "en".to_owned(),
+            }]
+        );
     }
 }

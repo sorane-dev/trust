@@ -254,13 +254,29 @@ pub fn verify_cades_detached_slices(
         .unwrap_or(SignerTrust::NotEvaluated);
 
     // Classify CAdES Baseline level.
-    let has_valid_sig_ts = signature_timestamps
+    let has_valid_sig_ts = signature_timestamps.iter().any(|ev| {
+        ev.check == SignatureCheck::Match
+            && (augmented_tsa.is_none() || ev.trusted_interval().is_some())
+    });
+    let has_valid_ltv_evidence = artifacts.crl_values.iter().any(|der| {
+        x509_cert::crl::CertificateList::<x509_cert::certificate::Rfc5280>::from_der(der).is_ok()
+    }) || artifacts
+        .ocsp_values
         .iter()
-        .any(|ev| ev.check == SignatureCheck::Match);
-    let has_ltv = !artifacts.crl_values.is_empty()
-        || !artifacts.ocsp_values.is_empty()
-        || !artifacts.certificate_values.is_empty();
-    let has_archive_ts = !artifacts.archive_timestamps.is_empty();
+        .any(|der| is_structurally_valid_ocsp_response(der))
+        || artifacts
+            .certificate_values
+            .iter()
+            .any(|der| x509_cert::Certificate::from_der(der).is_ok());
+    let has_ltv = has_valid_ltv_evidence
+        && (augmented_signer.is_none() || signer_trust == SignerTrust::PathValidated);
+    let has_archive_ts = has_valid_sig_ts
+        && has_ltv
+        && artifacts.archive_timestamps.iter().any(|tok| {
+            let ev = timestamp::verify_archive_timestamp_token(tok, augmented_tsa.as_ref());
+            ev.check == SignatureCheck::Match
+                && (augmented_tsa.is_none() || ev.trusted_interval().is_some())
+        });
 
     let level = if !verified.has_certificate_binding {
         CadesLevel::BasicCms
@@ -584,6 +600,63 @@ fn read_der_tlv_with_full(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (tag, body, rest) = read_der_tlv(data)?;
     let used = data.len().checked_sub(rest.len())?;
     Some((tag, body, data.get(..used)?))
+}
+
+/// Verify that `der` is a structurally well-formed RFC 6960 `OCSPResponse`
+/// with `responseStatus == successful (0)` and a `BasicOCSPResponse` payload.
+fn is_structurally_valid_ocsp_response(der: &[u8]) -> bool {
+    let Some((0x30, body, rest)) = read_der_tlv(der) else {
+        return false;
+    };
+    if !rest.is_empty() {
+        return false;
+    }
+    let Some((0x0A, status_val, after_status)) = read_der_tlv(body) else {
+        return false;
+    };
+    if status_val != [0x00] {
+        return false;
+    }
+    let Some((0xA0, ctx_body, after_ctx)) = read_der_tlv(after_status) else {
+        return false;
+    };
+    if !after_ctx.is_empty() {
+        return false;
+    }
+    let Some((0x30, rb_body, rb_rest)) = read_der_tlv(ctx_body) else {
+        return false;
+    };
+    if !rb_rest.is_empty() {
+        return false;
+    }
+    let Some((0x06, _, oid_full)) = read_der_tlv_with_full(rb_body) else {
+        return false;
+    };
+    if ObjectIdentifier::from_der(oid_full).ok() != Some(OID_OCSP_BASIC) {
+        return false;
+    }
+    let Some((0x04, basic_der, after_resp)) = read_der_tlv(&rb_body[oid_full.len()..]) else {
+        return false;
+    };
+    if !after_resp.is_empty() {
+        return false;
+    }
+    let Some((0x30, basic_body, basic_rest)) = read_der_tlv(basic_der) else {
+        return false;
+    };
+    if !basic_rest.is_empty() {
+        return false;
+    }
+    let Some((0x30, _, after_tbs)) = read_der_tlv(basic_body) else {
+        return false;
+    };
+    let Some((0x30, _, after_alg)) = read_der_tlv(after_tbs) else {
+        return false;
+    };
+    let Some((0x03, sig_bits, _)) = read_der_tlv(after_alg) else {
+        return false;
+    };
+    !sig_bits.is_empty()
 }
 
 #[cfg(test)]

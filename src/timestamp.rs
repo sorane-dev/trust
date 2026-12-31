@@ -87,6 +87,17 @@ pub fn inspect_token(
     check_token(token, stamped, padded, validator).unwrap_or_else(TimestampEvidence::failed)
 }
 
+/// Verify an embedded CAdES `archive-time-stamp-v3` / `v2` RFC 3161 `TimeStampToken`
+/// (CMS `SignedData`, `TSTInfo` structure, digest algorithm length, CMS signature,
+/// ESS certificate binding, critical exclusive `id-kp-timeStamping` EKU, and optional
+/// TSA PKI trust validation).
+pub(crate) fn verify_archive_timestamp_token(
+    token: &[u8],
+    validator: Option<&TimestampValidator>,
+) -> TimestampEvidence {
+    check_token_inner(token, None, false, validator).unwrap_or_else(TimestampEvidence::failed)
+}
+
 #[derive(Sequence)]
 struct MessageImprint {
     algorithm: AlgorithmIdentifierOwned,
@@ -125,6 +136,15 @@ fn check_token(
     padded: bool,
     validator: Option<&TimestampValidator>,
 ) -> Result<TimestampEvidence, SignatureCheck> {
+    check_token_inner(token, Some(stamped), padded, validator)
+}
+
+fn check_token_inner(
+    token: &[u8],
+    stamped: Option<&[&[u8]]>,
+    padded: bool,
+    validator: Option<&TimestampValidator>,
+) -> Result<TimestampEvidence, SignatureCheck> {
     let malformed = || unavailable("malformed RFC 3161 TSTInfo");
     let data = cms::decode_signed_data(token, padded)?;
     if data.encap_content_info.econtent_type != TST_INFO {
@@ -155,8 +175,15 @@ fn check_token(
     if !valid_digest_params(&info.imprint.algorithm) {
         return Err(malformed());
     }
-    if digest(info.imprint.algorithm.oid, stamped)? != info.imprint.hash.as_bytes() {
-        return Err(SignatureCheck::Mismatch);
+    if let Some(stamped_slices) = stamped {
+        if digest(info.imprint.algorithm.oid, stamped_slices)? != info.imprint.hash.as_bytes() {
+            return Err(SignatureCheck::Mismatch);
+        }
+    } else {
+        let expected_len = digest(info.imprint.algorithm.oid, &[])?.len();
+        if info.imprint.hash.as_bytes().len() != expected_len {
+            return Err(malformed());
+        }
     }
     let (generation, earliest, latest) = time_interval(&info).ok_or_else(malformed)?;
     let signer = cms::verify_signer(&data, signer, &[encoded.as_bytes()])?;
@@ -186,11 +213,28 @@ fn check_token(
             ));
         }
     }
+    if stamped.is_none() {
+        let validity = tbs.validity();
+        let not_before = validity.not_before.to_unix_duration().as_secs();
+        let not_after = validity.not_after.to_unix_duration().as_secs();
+        if earliest < not_before || latest > not_after {
+            return Err(unavailable(
+                "archive timestamp generation time is outside the TSA certificate validity window",
+            ));
+        }
+    }
     let mut check = SignatureCheck::Match;
     let certificate_path = validator.and_then(|validator| {
         if latest > validator.0.verification_time() {
-            check = unavailable("timestamp is later than the verification time");
-            return None;
+            if stamped.is_some() {
+                check = unavailable("timestamp is later than the verification time");
+                return None;
+            }
+            return Some(
+                validator
+                    .0
+                    .validate_signer(&signer.certificate, &signer.intermediates),
+            );
         }
         Some(path_for_interval(
             &validator.0,

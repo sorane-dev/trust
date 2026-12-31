@@ -40,8 +40,8 @@ pub use c2pa::{
     C2PA_OID_CERT_POLICY, C2PA_OID_CPL_RECORD_ID_EXT, C2PA_OID_EKU_CLAIM_SIGNING,
     C2PA_TRUST_LIST_JSON_URL, C2PA_TRUST_LIST_PEM_URL, C2PA_TSA_TRUST_LIST_JSON_URL,
     C2PA_TSA_TRUST_LIST_PEM_URL, C2paAssuranceLevel, C2paCertProfileReport, C2paCertRole,
-    inspect_c2pa_cert_profile, load_c2pa_trust_lists_into_pool, parse_c2pa_trust_list_json,
-    parse_c2pa_trust_list_pem,
+    inspect_c2pa_cert_profile, load_c2pa_trust_lists_into_pool,
+    load_c2pa_trust_lists_into_pool_pinned, parse_c2pa_trust_list_json, parse_c2pa_trust_list_pem,
 };
 #[cfg(feature = "verification")]
 pub use cades::{
@@ -115,6 +115,6 @@ pub use validation::{SignatureCheck, SignatureValidation, SignerTrust, VerifyOpt
 pub use x509::{
     AuthorityAccessInfo, MAX_CERT_DER_BYTES, QcLimitValue, QcPdsLocation, QcStatements, QcType,
     SemanticIdentifier, X509CertSummary, extract_subject_semantic_identifiers_from_der,
-    parse_authority_access_from_der, parse_qc_statements_from_der, parse_semantic_identifier,
-    parse_x509_base64, parse_x509_der,
+    is_safe_http_url, parse_authority_access_from_der, parse_qc_statements_from_der,
+    parse_semantic_identifier, parse_x509_base64, parse_x509_der,
 };

@@ -1059,3 +1059,209 @@ fn eudi_ts_119_412_6_profile_and_sha256_pinning_helpers_work_end_to_end() {
     };
     assert!(verify_pinned_der_entries(&[(&bad_pin, &ca_cert)]).is_err());
 }
+
+#[test]
+fn cades_level_spoofing_resistance_rejects_forged_ats_garbage_ltv_and_untrusted_tsa() {
+    let eval_time = parse_iso8601_utc_unix("2026-06-01T12:00:00Z").expect("ts");
+    let qca_key = SigningKey::from_bytes(&[0x51u8; 32].into()).expect("qca");
+    let signer_key = SigningKey::from_bytes(&[0x52u8; 32].into()).expect("signer");
+    let tsa_key = SigningKey::from_bytes(&[0x53u8; 32].into()).expect("tsa");
+    let rogue_tsa_key = SigningKey::from_bytes(&[0x54u8; 32].into()).expect("rogue tsa");
+
+    let qca_cert = issue_p256_cert(
+        1,
+        "SpoofTest QCA",
+        "SpoofTest QCA",
+        None,
+        &qca_key,
+        &qca_key,
+        true,
+        vec![],
+    );
+    let signer_cert = issue_p256_cert(
+        2,
+        "SpoofTest QCA",
+        "SpoofTest Signer",
+        Some("NTRDE-HRB12345"),
+        &signer_key,
+        &qca_key,
+        false,
+        vec![build_qc_statements_ext(true, 1)],
+    );
+    let tsa_eku = der_seq(&[
+        der_oid(&[0x55, 0x1D, 0x25]),
+        der_tlv(0x01, &[0xFF]),
+        der_tlv(
+            0x04,
+            &der_seq(&[der_oid(&[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08])]),
+        ),
+    ]);
+    let trusted_tsa_cert = issue_p256_cert(
+        3,
+        "SpoofTest Trusted QTST",
+        "SpoofTest Trusted QTST",
+        None,
+        &tsa_key,
+        &tsa_key,
+        false,
+        vec![tsa_eku.clone()],
+    );
+    let rogue_tsa_cert = issue_p256_cert(
+        4,
+        "SpoofTest Rogue TSA",
+        "SpoofTest Rogue TSA",
+        None,
+        &rogue_tsa_key,
+        &rogue_tsa_key,
+        false,
+        vec![tsa_eku],
+    );
+
+    let pool = build_eidas_pool(eval_time, &qca_cert, &trusted_tsa_cert);
+    let payload = b"CAdES level spoofing regression payload";
+
+    let opts = VerifyOptions::from_trust_list_pool(&pool, eval_time);
+    let (signer_val, tsa_val) = opts.build_validators().expect("validators");
+    let validation = sorane_trust::SignatureValidation {
+        signer: signer_val.as_ref(),
+        tsa: tsa_val.as_ref(),
+    };
+
+    let (_, raw_sig) = build_cades_detached_cms(
+        payload,
+        &signer_cert,
+        &signer_key,
+        "SpoofTest QCA",
+        2,
+        vec![],
+        vec![],
+    );
+
+    let oid_sig_tst = der_oid(&[
+        0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x02, 0x0E,
+    ]);
+    let oid_cert_values = der_oid(&[
+        0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x02, 0x17,
+    ]);
+    let oid_ats_v3 = der_oid(&[0x04, 0x00, 0x8D, 0x45, 0x02, 0x04]);
+
+    // 1. Appending arbitrary/forged archive-time-stamp-v3 bytes to a B-B signature MUST NOT promote to BaselineLta.
+    let forged_ats_attr = der_seq(&[
+        oid_ats_v3.clone(),
+        der_set(&[der_tlv(0x04, b"forged-archive-timestamp-bytes")]),
+    ]);
+    let (bb_with_forged_ats, _) = build_cades_detached_cms(
+        payload,
+        &signer_cert,
+        &signer_key,
+        "SpoofTest QCA",
+        2,
+        vec![forged_ats_attr.clone()],
+        vec![],
+    );
+    let rep_bb_forged = verify_cades_detached(&bb_with_forged_ats, payload, validation, None, None);
+    assert_eq!(rep_bb_forged.integrity, SignatureCheck::Match);
+    assert_eq!(rep_bb_forged.level, CadesLevel::BaselineB);
+
+    // 2. An untrusted (rogue) TSA signature-time-stamp MUST NOT promote to BaselineT when TSA trust is configured.
+    let rogue_sig_tst = build_rfc3161_token(
+        &raw_sig,
+        &rogue_tsa_cert,
+        &rogue_tsa_key,
+        "SpoofTest Rogue TSA",
+        4,
+    );
+    let attr_rogue_sig_tst = der_seq(&[
+        oid_sig_tst.clone(),
+        der_set(std::slice::from_ref(&rogue_sig_tst)),
+    ]);
+    let (untrusted_bt_cms, _) = build_cades_detached_cms(
+        payload,
+        &signer_cert,
+        &signer_key,
+        "SpoofTest QCA",
+        2,
+        vec![attr_rogue_sig_tst],
+        vec![],
+    );
+    let rep_untrusted_bt =
+        verify_cades_detached(&untrusted_bt_cms, payload, validation, None, None);
+    assert_eq!(rep_untrusted_bt.integrity, SignatureCheck::Match);
+    assert_eq!(rep_untrusted_bt.signature_timestamps.len(), 1);
+    assert_eq!(
+        rep_untrusted_bt.signature_timestamps[0].check,
+        SignatureCheck::Match
+    );
+    assert!(
+        rep_untrusted_bt.signature_timestamps[0]
+            .trusted_interval()
+            .is_none()
+    );
+    assert_eq!(rep_untrusted_bt.level, CadesLevel::BaselineB);
+
+    // 3. Garbage certificate-values on a valid B-T signature MUST NOT promote to BaselineLt.
+    let trusted_sig_tst = build_rfc3161_token(
+        &raw_sig,
+        &trusted_tsa_cert,
+        &tsa_key,
+        "SpoofTest Trusted QTST",
+        3,
+    );
+    let attr_trusted_sig_tst =
+        der_seq(&[oid_sig_tst, der_set(std::slice::from_ref(&trusted_sig_tst))]);
+    let garbage_cert_values = der_seq(&[
+        oid_cert_values.clone(),
+        der_set(&[der_seq(&[der_tlv(0x04, b"not-an-x509-cert")])]),
+    ]);
+    let (bt_with_garbage_ltv, _) = build_cades_detached_cms(
+        payload,
+        &signer_cert,
+        &signer_key,
+        "SpoofTest QCA",
+        2,
+        vec![attr_trusted_sig_tst.clone(), garbage_cert_values],
+        vec![],
+    );
+    let rep_garbage_ltv =
+        verify_cades_detached(&bt_with_garbage_ltv, payload, validation, None, None);
+    assert_eq!(rep_garbage_ltv.integrity, SignatureCheck::Match);
+    assert_eq!(rep_garbage_ltv.level, CadesLevel::BaselineT);
+
+    // 4. Forged archive-time-stamp-v3 bytes (or untrusted TSA ATS) on a valid B-LT signature MUST NOT promote to BaselineLta.
+    let fresh_crl = build_empty_p256_crl("SpoofTest QCA", &qca_key);
+    let valid_cert_values = der_seq(&[
+        oid_cert_values,
+        der_set(&[der_seq(std::slice::from_ref(&qca_cert))]),
+    ]);
+    let (blt_with_forged_ats, _) = build_cades_detached_cms(
+        payload,
+        &signer_cert,
+        &signer_key,
+        "SpoofTest QCA",
+        2,
+        vec![
+            attr_trusted_sig_tst.clone(),
+            valid_cert_values.clone(),
+            forged_ats_attr,
+        ],
+        vec![fresh_crl.clone()],
+    );
+    let rep_forged_lta =
+        verify_cades_detached(&blt_with_forged_ats, payload, validation, None, None);
+    assert_eq!(rep_forged_lta.integrity, SignatureCheck::Match);
+    assert_eq!(rep_forged_lta.level, CadesLevel::BaselineLt);
+
+    let rogue_ats_attr = der_seq(&[oid_ats_v3, der_set(&[rogue_sig_tst])]);
+    let (blt_with_rogue_ats, _) = build_cades_detached_cms(
+        payload,
+        &signer_cert,
+        &signer_key,
+        "SpoofTest QCA",
+        2,
+        vec![attr_trusted_sig_tst, valid_cert_values, rogue_ats_attr],
+        vec![fresh_crl],
+    );
+    let rep_rogue_lta = verify_cades_detached(&blt_with_rogue_ats, payload, validation, None, None);
+    assert_eq!(rep_rogue_lta.integrity, SignatureCheck::Match);
+    assert_eq!(rep_rogue_lta.level, CadesLevel::BaselineLt);
+}
